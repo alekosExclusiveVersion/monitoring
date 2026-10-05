@@ -87,6 +87,14 @@ class ClassifyB24Texts(unittest.TestCase):
         v = msg_parse.classify("доступ восстановлен", self.cfg)
         self.assertEqual(v["kind"], "restore_noserver")
 
+    def test_planned_upgrade_to_shadow(self):
+        v = msg_parse.classify(
+            "Сегодня в 21:00 будет обновление почтового сервера "
+            "Cloudmail.auto-vision.ru, ожидается даунтайм до двух часов.",
+            self.cfg)
+        self.assertEqual(v["kind"], "shadow")
+        self.assertEqual(v["reason"], "planned")
+
     def test_planned_maintenance_to_shadow(self):
         v = msg_parse.classify(
             "Сегодня в 20:00 по МСК будет производится замена сбойного "
