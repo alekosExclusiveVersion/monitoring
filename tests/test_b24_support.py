@@ -87,10 +87,26 @@ class ClassifyB24Texts(unittest.TestCase):
         v = msg_parse.classify("доступ восстановлен", self.cfg)
         self.assertEqual(v["kind"], "restore_noserver")
 
-    def test_planned_upgrade_to_shadow(self):
+    def test_downtime_beats_planned(self):
         v = msg_parse.classify(
             "Сегодня в 21:00 будет обновление почтового сервера "
             "Cloudmail.auto-vision.ru, ожидается даунтайм до двух часов.",
+            self.cfg)
+        self.assertEqual(v["kind"], "incident")
+        self.assertEqual(v["reason"], "problem")
+
+    def test_disk_replacement_is_incident(self):
+        v = msg_parse.classify(
+            "Сегодня в 20:00 будет производится замена сбойного диска "
+            "на сервере 72ua. Ожидаемое время даунтайма до 30 минут.",
+            self.cfg)
+        self.assertEqual(v["kind"], "incident")
+        self.assertEqual(v["servers"], ["72ua"])
+
+    def test_pure_planned_to_shadow(self):
+        v = msg_parse.classify(
+            "Сегодня в 21:00 будет обновление почтового сервера "
+            "Cloudmail.auto-vision.ru.",
             self.cfg)
         self.assertEqual(v["kind"], "shadow")
         self.assertEqual(v["reason"], "planned")
