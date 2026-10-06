@@ -225,6 +225,70 @@ class DigestAggregateTestCase(unittest.TestCase):
         self.assertEqual(agg["incidents"], 0)
         self.assertIn("тихо", pd.build_digest(agg, start, now).lower())
 
+    def test_detail_lines_in_tech_language(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [
+            event((now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                  "single_provider",
+                  window="w1",
+                  suppressed={
+                      "runtime": {"entries": [
+                          {"provider": "nikei_ru", "cur": 25.6, "base": 0.6,
+                           "p95": 50.0, "ratio": 46.2, "n": 174}]},
+                      "errors": {"entries": [
+                          {"provider": "akparts", "pct": 47.0,
+                           "base_pct": 13.4, "n": 581}]}}),
+        ]
+        agg = pd._aggregate(recs, start)
+        text = pd.build_digest(agg, start, now)
+        self.assertIn("25.6 с", text)
+        self.assertIn("норма 0.6 с", text)
+        self.assertIn("p95 50 с", text)
+        self.assertIn("47% ошибочных", text)
+        self.assertIn("норма 13.4%", text)
+        self.assertIn("замеров 581", text)
+        self.assertIn("эпизодов 1", text)
+        self.assertIn("Хроника событий", text)
+        self.assertIn("одиночный сбой", text)
+
+    def test_incident_entries_aggregated(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [
+            event((now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+                  "incident",
+                  signals={"runtime": {
+                      "n": 1, "providers": ["p1"],
+                      "entries": [{"provider": "p1", "cur": 40.0,
+                                   "base": 1.0, "p95": 45.0,
+                                   "ratio": 40.0, "n": 100}]},
+                      "errors": {"n": 0, "providers": []},
+                      "volume": {"fired": False}}),
+        ]
+        agg = pd._aggregate(recs, start)
+        self.assertEqual(agg["incident_providers"].get("p1"), 1)
+        text = pd.build_digest(agg, start, now)
+        self.assertIn("40 с", text)
+        self.assertIn("×40", text)
+
+    def test_volume_drop_detailed(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [
+            event((now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                  "incident",
+                  signals={"runtime": [], "errors": [],
+                           "volume": {"fired": True, "ratio": 0.5,
+                                      "cur": 500, "base": 1000}}),
+        ]
+        agg = pd._aggregate(recs, start)
+        self.assertEqual(agg["volume_drops"], 1)
+        self.assertEqual(len(agg["volume_events"]), 1)
+        text = pd.build_digest(agg, start, now)
+        self.assertIn("Объём запросов", text)
+        self.assertIn("×0.5", text)
+
     def test_digest_dry_run_does_not_send_or_save(self):
         with mock.patch.object(pd, "_load_events", return_value=[]), \
              mock.patch.object(pd, "send_b24") as sb, \

@@ -14,7 +14,10 @@ logs/pricing_alert_events.jsonl, а этот скрипт агрегирует �
 "YYYY-MM-DD HH:MM:SS". --dry-run печатает и не шлёт/не двигает state.
 
 Формат:
-  📊 Проценка · сводка 15:00–21:00 (тихо | инциденты | одиночные | объёмы)
+  📊 Проценка · сводка 15:00–21:00: Итог (счётчики), детализация по
+  поставщикам языком техспеца (текущее vs норма, p95, кратность, % ошибок
+  500+, число замеров, эпизоды, впервые/последний), просадки объёма,
+  хроника событий периода, ссылки на графики.
   Пустой период — короткое «✅ Тихо» (видно что дайджест жив).
 
 Запуск Windows (см. windows/tasks-windows.ps1):
@@ -39,6 +42,79 @@ DIGEST_STATE = REPO / "logs" / "pricing_digest_state.json"
 FMT = "%Y-%m-%d %H:%M:%S"
 DEFAULT_HOURS = 8
 MAX_PROVIDERS = 6
+MAX_TIMELINE = 10
+
+DECISION_RU = {
+    "incident": "инцидент",
+    "escalation": "продление инцидента",
+    "ongoing": "инцидент активен",
+    "recovery": "восстановление",
+    "single_provider": "одиночный сбой",
+    "single_provider_recovery": "одиночный восстановился",
+    "single_provider_silent": "одиночный (тихий повтор)",
+    "volume_drop": "обвал объёма",
+}
+
+
+def _ru_decision(dec: str) -> str:
+    return DECISION_RU.get(dec, dec)
+
+
+def _fmt_int(n) -> str:
+    try:
+        return f"{int(n):,}".replace(",", " ")
+    except (TypeError, ValueError):
+        return str(n)
+
+
+def _fmt_num(x):
+    """Число без лишних нулей: 25.6 → '25.6', 50.0 → '50'."""
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return str(x)
+    return str(int(f)) if f == int(f) else str(round(f, 1))
+
+
+def _fmt_rt_line(name: str, d: dict) -> str:
+    """Строка техспецу: времена, норма, p95, кратность, замеры, эпизоды."""
+    bit = f"{name}: "
+    if d.get("cur") is not None and d.get("base") is not None:
+        bit += (f"{_fmt_num(d['cur'])} с "
+                f"(норма {_fmt_num(d['base'])} с")
+        if d.get("p95") is not None:
+            bit += f", p95 {_fmt_num(d['p95'])} с"
+        bit += f", ×{_fmt_num(d.get('ratio', 0))})"
+    elif d.get("ratio"):
+        bit += f"замедление до ×{_fmt_num(d['ratio'])} к норме"
+    else:
+        bit += "сигнал без метрик"
+    if d.get("n") is not None:
+        bit += f", замеров {_fmt_int(d['n'])}"
+    bit += f", эпизодов {d.get('hits', 1)}"
+    if d.get("first"):
+        bit += f", впервые {_short_ts(d['first'])}"
+    if d.get("last") and d.get("last") != d.get("first"):
+        bit += f", последний {_short_ts(d['last'])}"
+    return bit
+
+
+def _fmt_err_line(name: str, d: dict) -> str:
+    bit = f"{name}: "
+    if d.get("pct") is not None:
+        bit += f"{_fmt_num(d['pct'])}% ошибочных"
+        if d.get("base_pct") is not None:
+            bit += f" (норма {_fmt_num(d['base_pct'])}%)"
+    else:
+        bit += "сигнал без метрик"
+    if d.get("n") is not None:
+        bit += f", замеров {_fmt_int(d['n'])}"
+    bit += f", эпизодов {d.get('hits', 1)}"
+    if d.get("first"):
+        bit += f", впервые {_short_ts(d['first'])}"
+    if d.get("last") and d.get("last") != d.get("first"):
+        bit += f", последний {_short_ts(d['last'])}"
+    return bit
 
 
 def _ts_now() -> str:
@@ -105,6 +181,69 @@ def _window_bounds(args, state: dict) -> tuple[datetime, datetime]:
     return now - timedelta(hours=DEFAULT_HOURS), now
 
 
+def _sig_entries(block) -> list[dict]:
+    """Entries сигналов в любом формате: dict{entries|providers} или список."""
+    if isinstance(block, dict):
+        entries = block.get("entries")
+        if isinstance(entries, list):
+            return [e for e in entries if isinstance(e, dict)]
+        return [{"provider": p} for p in block.get("providers") or []
+                if p]
+    if isinstance(block, list):
+        return [e for e in block if isinstance(e, dict)]
+    return []
+
+
+def _bump_rt(store: dict, entry: dict, ts: str) -> None:
+    name = entry.get("provider")
+    if not name:
+        return
+    try:
+        ratio = float(entry.get("ratio") or 0)
+    except (TypeError, ValueError):
+        ratio = 0
+    cur = store.get(name)
+    if cur is None:
+        store[name] = {
+            "ratio": ratio, "cur": entry.get("cur"),
+            "base": entry.get("base"), "p95": entry.get("p95"),
+            "n": entry.get("n"), "hits": 1, "first": ts, "last": ts,
+        }
+        return
+    cur["hits"] += 1
+    cur["last"] = ts
+    if ratio > cur["ratio"]:
+        cur.update({"ratio": ratio, "cur": entry.get("cur"),
+                    "base": entry.get("base"), "p95": entry.get("p95"),
+                    "n": entry.get("n")})
+
+
+def _bump_err(store: dict, entry: dict, ts: str) -> None:
+    name = entry.get("provider")
+    if not name:
+        return
+    try:
+        pct = float(entry.get("pct") or 0)
+    except (TypeError, ValueError):
+        pct = 0
+    cur = store.get(name)
+    if cur is None:
+        store[name] = {
+            "pct": pct, "base_pct": entry.get("base_pct"),
+            "n": entry.get("n"), "hits": 1, "first": ts, "last": ts,
+        }
+        return
+    cur["hits"] += 1
+    cur["last"] = ts
+    if pct > cur["pct"]:
+        cur.update({"pct": pct, "base_pct": entry.get("base_pct"),
+                    "n": entry.get("n")})
+
+
+def _short_ts(ts: str) -> str:
+    return ts[11:16] if len(ts) >= 16 else ts
+
+
 def _aggregate(events: list[dict],
                start: datetime) -> dict:
     """Считает период [start, now): инциденты, одиночные, объёмы, тишина."""
@@ -124,6 +263,14 @@ def _aggregate(events: list[dict],
         "windows": [],
         "watchdog_errors": 0,   # сбои лёгкого замера (не инциденты проценки)
         "watchdog_last": "",    # ts последнего сбоя замера
+        "rt_detail": {},        # provider -> {ratio,cur,base,p95,n,hits,first,last}
+        "err_detail": {},       # provider -> {pct,base_pct,n,hits,first,last}
+        "single_rt": {},        # то же по suppressed (одиночные, ниже порога)
+        "single_err": {},
+        "incident_providers": {},  # provider -> эпизодов в глобальных сигналах
+        "volume_events": [],    # [{ts, ratio, cur, base}]
+        "timeline": [],         # [{ts, dec, window, note}] — хроника периода
+        "eligible_max": {"runtime": 0, "errors": 0},
     }
     for rec in events:
         ts = _parse_ts(rec.get("ts") or "")
@@ -164,30 +311,85 @@ def _aggregate(events: list[dict],
                     agg["volume_drops"] += 1
             except (TypeError, ValueError):
                 pass
-        for r in (sig.get("runtime") or []):
-            if isinstance(r, dict) and r.get("provider"):
-                prev = agg["providers_runtime"].get(r["provider"], 0)
-                try:
-                    agg["providers_runtime"][r["provider"]] = max(
-                        prev, float(r.get("ratio") or 0))
-                except (TypeError, ValueError):
-                    pass
-        for e in (sig.get("errors") or []):
-            if isinstance(e, dict) and e.get("provider"):
-                prev = agg["providers_errors"].get(e["provider"], 0)
-                try:
-                    agg["providers_errors"][e["provider"]] = max(
-                        prev, float(e.get("pct") or 0))
-                except (TypeError, ValueError):
-                    pass
-        for key in ("runtime", "errors"):
-            entries = ((sup.get(key) or {}).get("entries")
-                       or (sup.get(key) or {}).get("providers") or [])
+        ts_s = str(rec.get("ts") or "")
+        for r in _sig_entries(sig.get("runtime")):
+            name = r.get("provider")
+            if not name:
+                continue
+            try:
+                ratio = float(r.get("ratio") or 0)
+            except (TypeError, ValueError):
+                ratio = 0
+            prev = agg["providers_runtime"].get(name, 0)
+            agg["providers_runtime"][name] = max(prev, ratio)
+            _bump_rt(agg["rt_detail"], r, ts_s)
+            agg["incident_providers"][name] = \
+                agg["incident_providers"].get(name, 0) + 1
+        for e in _sig_entries(sig.get("errors")):
+            name = e.get("provider")
+            if not name:
+                continue
+            try:
+                pct = float(e.get("pct") or 0)
+            except (TypeError, ValueError):
+                pct = 0
+            prev = agg["providers_errors"].get(name, 0)
+            agg["providers_errors"][name] = max(prev, pct)
+            _bump_err(agg["err_detail"], e, ts_s)
+            agg["incident_providers"][name] = \
+                agg["incident_providers"].get(name, 0) + 1
+        for key, store, bumper in (("runtime", agg["single_rt"], _bump_rt),
+                                   ("errors", agg["single_err"], _bump_err)):
+            entries = _sig_entries((sup.get(key) or {}).get("entries")
+                                   if isinstance(sup.get(key), dict)
+                                   else sup.get(key))
+            if not entries and isinstance(sup.get(key), dict):
+                entries = _sig_entries(sup.get(key))
             for item in entries:
-                name = item.get("provider") if isinstance(item, dict) else item
-                if name:
-                    agg["single_providers"][name] = \
-                        agg["single_providers"].get(name, 0) + 1
+                name = item.get("provider") if isinstance(item, dict) \
+                    else item
+                if not name:
+                    continue
+                agg["single_providers"][name] = \
+                    agg["single_providers"].get(name, 0) + 1
+                if isinstance(item, dict):
+                    bumper(store, item, ts_s)
+        vol = sig.get("volume") or {}
+        if isinstance(vol, dict) and (vol.get("fired") or vol.get("ratio")):
+            try:
+                ratio_v = float(vol.get("ratio") or 0)
+            except (TypeError, ValueError):
+                ratio_v = 0
+            if vol.get("fired") or ratio_v < 1.0:
+                agg["volume_events"].append(
+                    {"ts": ts_s, "ratio": vol.get("ratio"),
+                     "cur": vol.get("cur"), "base": vol.get("base")})
+        elig = rec.get("eligible") or {}
+        try:
+            agg["eligible_max"]["runtime"] = max(
+                agg["eligible_max"]["runtime"],
+                int(elig.get("runtime") or 0))
+            agg["eligible_max"]["errors"] = max(
+                agg["eligible_max"]["errors"],
+                int(elig.get("errors") or 0))
+        except (TypeError, ValueError):
+            pass
+        if dec not in ("normal", "watchdog_ok", "watchdog_error"):
+            names: list[str] = []
+            for block in (sig.get("runtime"), sig.get("errors")):
+                names += [e.get("provider", "")
+                          for e in _sig_entries(block)]
+            for block in (sup.get("runtime"), sup.get("errors")):
+                sub = block if isinstance(block, dict) else {}
+                names += [e.get("provider", "")
+                          for e in _sig_entries(sub.get("entries")
+                                                if isinstance(sub, dict)
+                                                else sub)]
+            names = [n for n in dict.fromkeys(names) if n]
+            note = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
+            agg["timeline"].append(
+                {"ts": ts_s, "dec": dec,
+                 "window": rec.get("window") or "", "note": note})
     return agg
 
 
@@ -244,20 +446,85 @@ def build_digest(agg: dict, start: datetime, end: datetime,
         lines.append(f"  • пропущенных замеров: "
                      f"{agg['watchdog_errors']}{tail}")
 
-    if agg["providers_runtime"] or agg["providers_errors"]:
-        lines += ["", "Глобальные поставщики (макс. за период):"]
+    elig = agg.get("eligible_max") or {}
+    if elig.get("runtime") or elig.get("errors"):
+        lines.append(f"  • под наблюдением (макс. за период): "
+                     f"{elig.get('runtime', 0)} по времени ответа / "
+                     f"{elig.get('errors', 0)} по ошибкам")
+
+    if agg["rt_detail"]:
+        lines += ["", "Замедления · глобальные сигналы (худшее за период):"]
+        for name, d in sorted(agg["rt_detail"].items(),
+                              key=lambda kv: -kv[1]["ratio"])[:MAX_PROVIDERS]:
+            lines.append("  • " + _fmt_rt_line(name, d))
+    elif agg["providers_runtime"]:
+        lines += ["", "Замедления · глобальные сигналы (метрик в журнале "
+                      "нет — записи до детализации):"]
         for name, ratio in sorted(agg["providers_runtime"].items(),
                                   key=lambda kv: -kv[1])[:MAX_PROVIDERS]:
-            lines.append(f"  • {name}: замедление до ×{ratio:.0f} к норме")
-        for name, pct in sorted(agg["providers_errors"].items(),
-                                 key=lambda kv: -kv[1])[:MAX_PROVIDERS]:
-            lines.append(f"  • {name}: ошибки 500+ до {pct:.0f}%")
+            hits = agg["incident_providers"].get(name, 0)
+            lines.append(f"  • {name}: замедление до ×{ratio:.0f} к норме, "
+                         f"эпизодов {hits}")
 
-    if agg["single_providers"]:
-        lines += ["", "Одиночные поставщики (ниже порога глобальности):"]
-        for name, hits in sorted(agg["single_providers"].items(),
-                                  key=lambda kv: -kv[1])[:MAX_PROVIDERS]:
-            lines.append(f"  • {name}: упоминаний в журнале {hits}")
+    if agg["err_detail"]:
+        lines += ["", "Ошибки 500+ · глобальные сигналы (худшее за период):"]
+        for name, d in sorted(agg["err_detail"].items(),
+                              key=lambda kv: -kv[1]["pct"])[:MAX_PROVIDERS]:
+            lines.append("  • " + _fmt_err_line(name, d))
+    elif agg["providers_errors"]:
+        lines += ["", "Ошибки 500+ · глобальные сигналы (метрик в журнале "
+                      "нет — записи до детализации):"]
+        for name, pct in sorted(agg["providers_errors"].items(),
+                                key=lambda kv: -kv[1])[:MAX_PROVIDERS]:
+            hits = agg["incident_providers"].get(name, 0)
+            lines.append(f"  • {name}: ошибки 500+ до {pct:.0f}%, "
+                         f"эпизодов {hits}")
+
+    single_names = [n for n in dict.fromkeys(
+        list(agg["single_rt"]) + list(agg["single_err"]))]
+    if single_names or agg["single_providers"]:
+        lines += ["", "Одиночные · ниже порога глобальности "
+                      "(1–2 поставщика, не инцидент):"]
+        shown = 0
+        for name in sorted(
+                single_names,
+                key=lambda n: -(agg["single_rt"].get(n, {}).get("ratio", 0)
+                                + agg["single_err"].get(n, {}).get("pct", 0))):
+            if shown >= MAX_PROVIDERS:
+                break
+            shown += 1
+            parts = []
+            if name in agg["single_rt"]:
+                parts.append(_fmt_rt_line(name, agg["single_rt"][name]))
+            if name in agg["single_err"]:
+                parts.append(_fmt_err_line(name, agg["single_err"][name]))
+            lines.append("  • " + "; ".join(parts))
+        rest = [n for n in agg["single_providers"] if n not in single_names]
+        for name in sorted(rest,
+                           key=lambda n: -agg["single_providers"][n]
+                           )[:max(0, MAX_PROVIDERS - shown)]:
+            lines.append(f"  • {name}: упоминаний в журнале "
+                         f"{agg['single_providers'][name]} (без метрик)")
+
+    if agg["volume_events"]:
+        lines += ["", "Объём запросов (просадки):"]
+        for ev in agg["volume_events"][:MAX_PROVIDERS]:
+            bit = f"×{ev['ratio']}" if ev.get("ratio") is not None else "просадка"
+            wrap = ""
+            if ev.get("cur") is not None and ev.get("base") is not None:
+                wrap = (f" ({_fmt_int(ev['cur'])} вместо "
+                        f"{_fmt_int(ev['base'])})")
+            lines.append(f"  • {_short_ts(ev['ts'])}: объём {bit}{wrap}")
+
+    if agg["timeline"]:
+        lines += ["", f"Хроника событий (последние "
+                      f"{min(MAX_TIMELINE, len(agg['timeline']))} "
+                      f"из {len(agg['timeline'])}):"]
+        for ev in agg["timeline"][-MAX_TIMELINE:]:
+            tail = f" — {ev['note']}" if ev["note"] else ""
+            win = f" [окно {ev['window']}]" if ev["window"] else ""
+            lines.append(f"  • {_short_ts(ev['ts'])} "
+                         f"{_ru_decision(ev['dec'])}{tail}{win}")
 
     lines += ["", *_dashboard_links_period(start, end)]
     return "\n".join(lines)

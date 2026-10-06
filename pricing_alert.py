@@ -213,13 +213,29 @@ def _log_event(decision: str, cur: dict, base: dict, det: dict,
             "runtime": {
                 "n": len(det.get("runtime", [])),
                 "providers": [r["provider"] for r in det.get("runtime", [])],
+                "entries": [
+                    {k: r.get(k) for k in
+                     ("provider", "cur", "base", "p95", "ratio", "n")
+                     if r.get(k) is not None}
+                    for r in det.get("runtime", [])
+                    if isinstance(r, dict) and r.get("provider")
+                ],
             },
             "errors": {
                 "n": len(det.get("errors", [])),
                 "providers": [e["provider"] for e in det.get("errors", [])],
+                "entries": [
+                    {k: e.get(k) for k in
+                     ("provider", "pct", "base_pct", "n")
+                     if e.get(k) is not None}
+                    for e in det.get("errors", [])
+                    if isinstance(e, dict) and e.get("provider")
+                ],
             },
             "volume": {"fired": bool(det.get("volume")),
-                       "ratio": (det.get("volume") or {}).get("ratio")},
+                       "ratio": (det.get("volume") or {}).get("ratio"),
+                       "cur": (det.get("volume") or {}).get("cur"),
+                       "base": (det.get("volume") or {}).get("base")},
         },
         "suppressed": det.get("suppressed", {}),
         "fired": fired,
