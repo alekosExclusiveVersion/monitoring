@@ -14,8 +14,10 @@ Telegram шлются без него.
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -28,6 +30,34 @@ TS_B24 = Path(
     os.environ.get("TS_B24", str(Path.home() / "Work/ts-b24/scripts"))
 )
 SECRET_NS = "opencode"
+
+# Нейтральная разметка ссылок в текстах уведомлений: [[текст|url]].
+# Рендерится под канал: B24 — BBCode, Telegram — HTML-анкор, остальные — plain.
+LINK_RE = re.compile(r"\[\[([^|\]]+)\|([^\]]+)\]\]")
+
+
+def render_b24(text: str) -> str:
+    """[[текст|url]] → [url=...]...[/url] (BBCode чата B24)."""
+    return LINK_RE.sub(r"[url=\2]\1[/url]", text)
+
+
+def render_telegram(text: str) -> str:
+    """[[текст|url]] → <a href> (parse_mode=HTML); остальное экранируется."""
+    parts = LINK_RE.split(text)
+    out = []
+    for i, chunk in enumerate(parts):
+        if i % 3 == 0:
+            out.append(html.escape(chunk, quote=False))
+        elif i % 3 == 1:
+            label = html.escape(chunk, quote=False)
+            url = html.escape(parts[i + 1], quote=True)
+            out.append(f'<a href="{url}">{label}</a>')
+    return "".join(out)
+
+
+def render_plain(text: str) -> str:
+    """[[текст|url]] → 'текст: url' (баннеры, лог-фолбэк)."""
+    return LINK_RE.sub(r"\1: \2", text)
 
 
 def _env_secret(service: str) -> str | None:
@@ -71,6 +101,7 @@ def _esc_osascript(text: str) -> str:
 
 
 def send_macos(title: str, body: str) -> None:
+    body = render_plain(body)
     first_line = body.splitlines()[0][:90] if body else title
     script = (
         f'display notification "{_esc_osascript(body)}" '
@@ -83,6 +114,53 @@ def send_macos(title: str, body: str) -> None:
     )
     if res.returncode != 0:
         raise RuntimeError(f"osascript rc={res.returncode}: {res.stderr.strip()[:120]}")
+
+
+def send_windows_toast(title: str, body: str) -> None:
+    """Windows 10/11 всплывающий тост через WinRT, без внешних зависимостей.
+
+    Текст уходит как есть (включая диагностику вида «пропущенных замеров»):
+    тост сам сворачивает длинное тело, полный текст виден при раскрытии.
+    Работает в интерактивной сессии пользователя — в т.ч. из задачи
+    планировщика, запущенной под тем же пользователем (pythonw.exe).
+    """
+    import base64
+    import xml.sax.saxutils as _sax
+
+    if os.name != "nt":
+        raise RuntimeError("windows-toast доступен только на Windows")
+    esc = _sax.escape
+    xml = (
+        "<toast><visual><binding template=\"ToastGeneric\">"
+        f"<text>{esc(title)}</text><text>{esc(body[:3800])}</text>"
+        "</binding></visual></toast>"
+    )
+    # Base64 без кавычек — безопасно встраивается в однокавычечную PS-строку.
+    # WinRT-типы — по полному имени с ContentType=WindowsRuntime: короткое
+    # [Windows.Data.Xml.Dom.XmlDocument] на части машин не резолвится
+    # (TypeNotFound), полное работает везде (проверено на Win11 24H2 / PS 5.1).
+    b64 = base64.b64encode(xml.encode("utf-8")).decode("ascii")
+    ps = (
+        "$xml=[Text.Encoding]::Utf8.GetString("
+        "[Convert]::FromBase64String('" + b64 + "'));"
+        "$doc=[Windows.Data.Xml.Dom.XmlDocument, "
+        "Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime]::new();"
+        "$doc.LoadXml($xml);"
+        "$t=[Windows.UI.Notifications.ToastNotification, "
+        "Windows.UI.Notifications.ToastNotification, "
+        "ContentType=WindowsRuntime]::new($doc);"
+        "[Windows.UI.Notifications.ToastNotificationManager, "
+        "Windows.UI.Notifications.ToastNotificationManager, "
+        "ContentType=WindowsRuntime]::"
+        "CreateToastNotifier('Tradesoft monitoring').Show($t)"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        capture_output=True, text=True, timeout=30,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"toast rc={res.returncode}: {(res.stderr or '').strip()[:120]}")
 
 
 def _b24_client():
@@ -98,7 +176,8 @@ def _b24_client():
 
 def send_b24(text: str, dialog: str = B24_CHAT) -> None:
     client = _b24_client()
-    client.call("im.message.add", {"DIALOG_ID": dialog, "MESSAGE": text})
+    client.call("im.message.add", {"DIALOG_ID": dialog,
+                                   "MESSAGE": render_b24(text)})
 
 
 def send_telegram(text: str) -> None:
@@ -115,7 +194,8 @@ def send_telegram(text: str) -> None:
         pass
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN / TG_ALERT_CHAT_ID2 not set")
-    payload = {"chat_id": chat_id, "text": text}
+    payload = {"chat_id": chat_id, "text": render_telegram(text),
+               "parse_mode": "HTML", "disable_web_page_preview": True}
     if thread_id:
         payload["message_thread_id"] = int(thread_id)
     ctx = ssl.create_default_context()

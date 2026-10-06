@@ -11,5 +11,8 @@
   "single_provider_every_hours": 3.0,
   "single_provider_error_pct": 20.0,
   "single_provider_runtime_sec": 20.0,
-  "single_provider_max_n": 1
+  "single_provider_max_n": 1,
+  "digest_enabled": true,
+  "digest_times": ["09:00", "15:00", "21:00"],
+  "digest_critical_immediate": true
 }

@@ -76,7 +76,7 @@ STATE = REPO / "logs" / "pricing_alert_state.json"
 EVENTS_LOG = REPO / "logs" / "pricing_alert_events.jsonl"
 
 sys.path.insert(0, str(REPO))
-from notify import secret_get, notify_all  # noqa: E402
+from notify import secret_get, notify_all, render_plain  # noqa: E402
 
 GRAFANA = "https://grafana.tradesoft.ru"
 DASH_UID = "000000020"
@@ -118,6 +118,12 @@ CONFIG_DEFAULTS = {
     "single_provider_sites": True,
     "watchdog_floor": 100,
     "registry_refresh_hour": 3,
+    # Дайджест 3×/сутки: коллектор пишет журнал, сводку шлёт pricing_digest.py.
+    # Критические старты глобальных инцидентов уходят сразу даже в
+    # --collect-only (digest_critical_immediate), остальное — только в сводку.
+    "digest_enabled": True,
+    "digest_times": ["09:00", "15:00", "21:00"],
+    "digest_critical_immediate": True,
 }
 
 
@@ -765,6 +771,16 @@ def _grafana_link(t_from: int, t_to: int, panel: int) -> str:
             f"orgId=1&from={t_from * 1000}&to={t_to * 1000}&viewPanel={panel}")
 
 
+def _link(label: str, url: str) -> str:
+    """Ссылка-анкор нейтральной разметкой [[текст|url]] (рендер — в notify)."""
+    return f"[[{label}|{url}]]"
+
+
+def _dashboard_links(t_from: int, t_to: int) -> list[str]:
+    return [_link("График времени", _grafana_link(t_from, t_to, 25)),
+            _link("График ошибок", _grafana_link(t_from, t_to, 27))]
+
+
 def _notify(text: str, title: str) -> None:
     errors = []
     for name, res in notify_all(title, text).items():
@@ -784,7 +800,7 @@ def _write_fallback(text: str) -> None:
     ))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as f:
-        f.write(f"{_ts()} pricing-alert: {text}\n")
+        f.write(f"{_ts()} pricing-alert: {render_plain(text)}\n")
 
 
 def _runs_phase2(cur_from: int, cur_to: int,
@@ -832,14 +848,95 @@ def _runs_phase2(cur_from: int, cur_to: int,
 
 def _single_site_sections(names: list[str], cfg: dict,
                           t_from: int, t_to: int) -> list[str]:
-    """Секции 'Влияние на поиск' по первым двум поставщикам (cap ради MySQL)."""
+    """Секции 'Влияние на поиск' по первым двум поставщикам (cap ради нагрузки).
+
+    Основной путь — ClickHouse service.provider_requests (2 лёгких запроса
+    на поставщика: текущий час + тот же час вчера, GROUP BY projectId).
+    Запасной — MySQL-скан --provider (только если ClickHouse упал, не если пуст).
+    """
     out: list[str] = []
     for p in names[:2]:
-        lines, _ = _runs_phase2(t_from, t_to, provider=p)
-        if lines:
-            out.append(f"Влияние на поиск (таймауты {p} по сайтам):")
-            out.extend(lines)
+        try:
+            rows = _ch_provider_sites(cfg, p, t_from, t_to)
+        except Exception as e:
+            print(f"{_ts()} сайты {p}: ClickHouse недоступен "
+                  f"({str(e)[:100]}), fallback MySQL")
+            rows = []
+            lines, _ = _runs_phase2(t_from, t_to, provider=p)
+            if lines:
+                out.append(f"Влияние на поиск (таймауты {p} по сайтам):")
+                out.extend(lines)
+            continue
+        if not rows:
+            continue
+        out.append(f"Влияние на поиск ({p} по сайтам):")
+        out.extend(rows)
     return out
+
+
+def _project_sites() -> dict[str, str]:
+    """projectId → домен из admin-кэша портала Projects (без сети, файл уже есть)."""
+    try:
+        data = json.loads((REPO / "logs" / "prj_admin_projects.json")
+                          .read_text(encoding="utf-8"))
+        projects = data.get("projects") if isinstance(data, dict) else []
+        return {str(x["id"]): str(x.get("name") or "") for x in projects
+                if isinstance(x, dict) and x.get("id") is not None
+                and x.get("name")}
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {}
+
+
+def _ch_provider_sites(cfg: dict, provider: str,
+                       t_from: int, t_to: int) -> list[str]:
+    """Сайты поставщика из service.provider_requests: ошибки + секунды.
+
+    2 лёгких запроса (cur + base, GROUP BY projectId, с фильтром партиции
+    Date — без него таблица сканируется минутами). projectId → домен через
+    admin-кэш; неизвестные — как #id.
+    """
+    esc = provider.replace("'", "''")
+    b_from, b_to = t_from - SHIFT_SEC, t_to - SHIFT_SEC
+
+    def _q(a: int, b: int) -> dict[str, dict]:
+        q = ("SELECT projectId, count() n, countIf(error!='') e, "
+             "avg(runtime) avg_r FROM service.provider_requests "
+             f"WHERE Date>=toDate({a}) AND Date<=toDate({b}) "
+             f"AND timestamp>=toDateTime({a}) AND timestamp<toDateTime({b}) "
+             f"AND provider='{esc}' GROUP BY projectId")
+        return {str(r["projectId"]): {"n": int(r["n"]),
+                                      "e": int(r["e"] or 0),
+                                      "avg": float(r["avg_r"] or 0)}
+                for r in _rows(_grafana_query(cfg, q, a, b))}
+
+    cur, base = _q(t_from, t_to), _q(b_from, b_to)
+    hours = max((t_to - t_from) / 3600, 0.001)
+    sites = _project_sites()
+    hits = []
+    for pid, c in cur.items():
+        if int(c["n"]) < MIN_PROVIDER_N:
+            continue
+        b = base.get(pid, {})
+        cur_rate = float(c["e"]) / hours
+        base_rate = float(b.get("e", 0)) / hours
+        err_delta = (cur_rate / base_rate) if base_rate > 0 else (
+            float("inf") if cur_rate >= 3 else 0.0)
+        avg_delta = float(c["avg"]) - float(b.get("avg", 0) or 0)
+        if not (cur_rate >= 3 and err_delta >= 2.0) and avg_delta < 5.0:
+            continue
+        name = sites.get(pid, f"#{pid}")
+        if cur_rate >= 3 and err_delta >= 2.0:
+            err_txt = (f"ошибок {_fmt_int(cur_rate)}/ч "
+                       f"(норма {_fmt_int(base_rate)}/ч)"
+                       if base_rate > 0 else f"ошибок {_fmt_int(cur_rate)}/ч (новое)")
+        else:
+            err_txt = f"ошибок {_fmt_int(cur_rate)}/ч"
+        hits.append((err_delta if err_delta != float("inf") else 1e9,
+                     avg_delta,
+                     f"    {name} — {err_txt}, среднее {c['avg']:.1f} с "
+                     f"(норма {float(b.get('avg', 0) or 0):.1f} с)"))
+    hits.sort(key=lambda h: (-h[0], -h[1]))
+    return [h[2] for h in hits[:MAX_SITES_IN_MSG]]
 
 
 def _build_message(det: dict, cfg: dict, t_from: int, t_to: int,
@@ -895,8 +992,7 @@ def _build_message(det: dict, cfg: dict, t_from: int, t_to: int,
                      f"(норма {_fmt_int(v['base'])}, ×{v['ratio']}); среднее {v['avg']} с, "
                      f"p99 {v['p99']} с, тяжёлых >10с: {_fmt_int(v['slow'])}")
         lines.append("")
-    lines.append(f"График времени: {_grafana_link(t_from, t_to, 25)}")
-    lines.append(f"График ошибок:  {_grafana_link(t_from, t_to, 27)}")
+    lines.extend(_dashboard_links(t_from, t_to))
     return "\n".join(lines)
 
 
@@ -944,8 +1040,7 @@ def _build_recovery_message(cur: dict, base: dict, cfg: dict,
             k, v = r.split("\t", 1)
             lines.append(f"  • {k:<{w}} {v}")
     lines.append("")
-    lines.append(f"График времени: {_grafana_link(t_from, t_to, 25)}")
-    lines.append(f"График ошибок:  {_grafana_link(t_from, t_to, 27)}")
+    lines.extend(_dashboard_links(t_from, t_to))
     return "\n".join(lines)
 
 
@@ -999,8 +1094,7 @@ def _build_single_message(det: dict, cfg: dict, t_from: int, t_to: int,
             names = ", ".join(providers) if providers else "—"
             lines.append(f"Влияние на поиск: следов {names} на сайтах не найдено.")
     lines.append("")
-    lines.append(f"График времени: {_grafana_link(t_from, t_to, 25)}")
-    lines.append(f"График ошибок:  {_grafana_link(t_from, t_to, 27)}")
+    lines.extend(_dashboard_links(t_from, t_to))
     return "\n".join(lines)
 
 
@@ -1013,8 +1107,7 @@ def _build_single_recovery_message(t_from: int, t_to: int,
         "",
         f"  • вернулся к норме: {names}",
         "",
-        f"График времени: {_grafana_link(t_from, t_to, 25)}",
-        f"График ошибок:  {_grafana_link(t_from, t_to, 27)}",
+        *_dashboard_links(t_from, t_to),
     ])
 
 
@@ -1039,12 +1132,17 @@ def _single_hits(det: dict, cfg: dict) -> list[str]:
 
 def _handle_single(cur: dict, base: dict, det: dict, cfg: dict,
                    t_from: int, t_to: int, state: dict,
-                   now_s: str, reg: dict | None = None) -> tuple[str | None, dict]:
+                   now_s: str, reg: dict | None = None,
+                   quiet: bool = False) -> tuple[str | None, dict]:
     """Тихий ярус: сбои ниже порога числа поставщиков (по умолчанию один).
 
     Троттлинг общий на все одиночные сбои: молчим single_provider_every_hours
     с последнего сообщения, затем присылаем одно накопленное. Восстановление
     присылаем ровно один раз на эпизод.
+
+    quiet=True (режим --collect-only для дайджеста 3×/сутки): решение и патч
+    состояния вычисляются как обычно (троттлинг-часы тикают), но _notify не
+    вызывается — текст уйдёт в ближайшей сводке pricing_digest.py.
 
     Возвращает (решение для журнала, патч состояния). Пустое решение означает,
     что одиночных сбоев не было и сообщать не о чем.
@@ -1057,9 +1155,10 @@ def _handle_single(cur: dict, base: dict, det: dict, cfg: dict,
         return None, {}
     if not names:
         if state.get("single_active"):
-            _notify(_build_single_recovery_message(
-                t_from, t_to, state.get("single_providers") or []),
-                "pricing-alert: поставщик восстановлен")
+            if not quiet:
+                _notify(_build_single_recovery_message(
+                    t_from, t_to, state.get("single_providers") or []),
+                    "pricing-alert: поставщик восстановлен")
             print(f"{_ts()} одиночный сбой закрыт: "
                   f"{', '.join(state.get('single_providers') or []) or '-'}")
             return "single_provider_recovery", {
@@ -1096,11 +1195,16 @@ def _handle_single(cur: dict, base: dict, det: dict, cfg: dict,
         hours = int(elapsed // 3600) if elapsed is not None else 0
         headline = (f"\U000026a0\ufe0f Отдельный поставщик деградирует уже {hours} ч · "
                     f"{_format_window(t_from, t_to)}")
-    site_sections = (_single_site_sections(names, cfg, t_from, t_to)
-                     if cfg.get("single_provider_sites", True) else None)
-    _notify(_build_single_message(det, cfg, t_from, t_to, names, eligible,
-                                  headline, active_now, site_sections),
-            "pricing-alert: поставщик деградировал")
+    if quiet:
+        # Дорогие site-секции (ClickHouse/MySQL) для несентого сообщения не
+        # нужны: дайджест агрегирует журнал без них. Троттлинг-патч ниже тот же.
+        print(f"{_ts()} одиночный сбой, в дайджест: {', '.join(names)}")
+    else:
+        site_sections = (_single_site_sections(names, cfg, t_from, t_to)
+                         if cfg.get("single_provider_sites", True) else None)
+        _notify(_build_single_message(det, cfg, t_from, t_to, names, eligible,
+                                      headline, active_now, site_sections),
+                "pricing-alert: поставщик деградировал")
     print(f"{_ts()} ОДИНОЧНЫЙ СБОЙ: {', '.join(names)}")
     return "single_provider", {
         "single_active": True,
@@ -1112,11 +1216,14 @@ def _handle_single(cur: dict, base: dict, det: dict, cfg: dict,
 
 def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
              now_s: str, reg: dict, full_label: str | None,
-             snap_label: str | None) -> int:
+             snap_label: str | None, quiet: bool = False) -> int:
     """Полный разбор окна: base из кэша, детект, single/incident/escalation.
 
     full_label — метка ровного часа для дедупа (None = скользящий разбор,
     метку не трогаем); snap_label — сохранить cur-снапшот + presence реестра.
+    quiet=True (--collect-only): журнал/state как обычно, но отправляется
+    только старт глобального инцидента (если digest_critical_immediate);
+    эскалации, single и восстановления уходят в дайджест без _notify.
     """
     print(f"{_ts()} окно {_format_window(cur_from, cur_to)} "
           f"(эталон {_format_dt(datetime.fromtimestamp(cur_from - SHIFT_SEC))})")
@@ -1133,10 +1240,14 @@ def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
         single_decision, single_patch = None, {}
         if cfg["single_provider_notify"]:
             single_decision, single_patch = _handle_single(
-                cur, base, det, cfg, cur_from, cur_to, state, now_s, reg)
+                cur, base, det, cfg, cur_from, cur_to, state, now_s, reg,
+                quiet=quiet)
         if state.get("active"):
-            body = _build_recovery_message(cur, base, cfg, cur_from, cur_to)
-            _notify(body, "pricing-alert: восстановлено")
+            if not quiet:
+                body = _build_recovery_message(cur, base, cfg, cur_from, cur_to)
+                _notify(body, "pricing-alert: восстановлено")
+            else:
+                print(f"{_ts()} восстановление, в дайджест")
         patch = {"active": False, "active_since": "", "last_notify": "",
                  "alerted_hours": 0, **single_patch}
         if full_label is not None:
@@ -1176,6 +1287,13 @@ def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
     escalate_every = float(cfg["escalate_every_hours"])
     last = datetime.strptime(state["last_notify"], "%Y-%m-%d %H:%M:%S")
     escalated = False
+    if quiet:
+        # Дайджест-режим: эскалации не шлём, last_notify не двигаем (иначе
+        # троттлинг съест свежесть для ручного режима). Решение для журнала —
+        # ongoing, детали уже в signals/suppressed записи.
+        _log_event("ongoing", cur, base, det, cfg, cur_from, cur_to)
+        print(f"{_ts()} продолжается (часов: {hours}), в дайджест")
+        return 0
     if hours >= 1 and (datetime.now() - last).total_seconds() >= escalate_every * 3600:
         _attach_trends(cfg, det, cur_from, cur_to)
         headline = (f"\U000026a0\ufe0f Веб-проценка замедлена уже {hours} ч "
@@ -1191,7 +1309,7 @@ def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Гибридный график (нагрузка на ClickHouse снижена ~5×):
 
     - открытый инцидент → полный скользящий разбор каждые 15 мин (свежесть
@@ -1200,7 +1318,18 @@ def main() -> int:
       кэша (вчерашний cur), дедуп по метке часа в state;
     - иначе → watchdog: 1 лёгкий запрос без GROUP BY/квантилей; при обвале —
       досрочный полный разбор скользящего часа.
+
+    --collect-only: режим коллектора для дайджеста 3×/сутки (09/15/21 МСК):
+    журнал/state пишутся как обычно, но отправляется только старт глобального
+    инцидента; эскалации, single и восстановления копятся в events.jsonl для
+    pricing_digest.py.
     """
+    import argparse
+    ap = argparse.ArgumentParser(description="Мониторинг веб-проценки.")
+    ap.add_argument("--collect-only", action="store_true",
+                    help="только сбор журнала/state, без спама (для дайджеста)")
+    args, _ = ap.parse_known_args(argv if argv is not None else sys.argv[1:])
+    quiet = bool(args.collect_only)
     _QMS.clear()
     _TREND_CACHE.clear()
     cfg = _load_config()
@@ -1219,11 +1348,12 @@ def main() -> int:
     label = _hour_label(h_to)
 
     if state.get("active"):
-        return _analyze(now - window, now, cfg, state, now_s, reg, None, None)
+        return _analyze(now - window, now, cfg, state, now_s, reg, None, None,
+                        quiet=quiet)
 
     if state.get("last_full_hour") != label:
         return _analyze(h_to - window, h_to, cfg, state, now_s, reg,
-                        label, _snapshot_label(h_to))
+                        label, _snapshot_label(h_to), quiet=quiet)
 
     w_to, w_from = now, now - WATCHDOG_SEC
     try:
@@ -1243,7 +1373,8 @@ def main() -> int:
     if _watchdog_fires(cur15, base_n, cfg):
         print(f"{_ts()} watchdog: обвал объёма, досрочный разбор "
               f"{_format_window(now - window, now)}")
-        return _analyze(now - window, now, cfg, state, now_s, reg, None, None)
+        return _analyze(now - window, now, cfg, state, now_s, reg, None, None,
+                        quiet=quiet)
     _log_event("watchdog_ok", {"volume": cur15}, {"volume": {"n": base_n}},
                {"runtime": [], "errors": [], "volume": {}, "suppressed": {}},
                cfg, w_from, w_to)

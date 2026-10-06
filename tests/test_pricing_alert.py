@@ -17,6 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pricing_alert as pa
 
+# Реальная _ch_provider_sites (setUp мокает её return_value=[] — для теста
+# ранжирования подменяем обратно на настоящую).
+_REAL_CH_SITES = pa._ch_provider_sites
+
 TF, TT = 1790420632, 1790424232
 
 
@@ -75,11 +79,14 @@ class PricingAlertTestCase(unittest.TestCase):
         notify.start()
         self.addCleanup(notify.stop)
 
-        # MySQL-скан по умолчанию замокирован: прямой вызов _handle_single
-        # не должен порождать живой subprocess.
+        # MySQL-скан и ClickHouse-сайты по умолчанию замокированы: прямой
+        # вызов _handle_single не должен порождать живых запросов.
         phase2 = mock.patch.object(pa, "_runs_phase2", return_value=([], 0.0))
         phase2.start()
         self.addCleanup(phase2.stop)
+        ch_sites = mock.patch.object(pa, "_ch_provider_sites", return_value=[])
+        ch_sites.start()
+        self.addCleanup(ch_sites.stop)
 
     def run_main_hourly(self, cur, base, cfg, watchdog_n=1000):
         """Без сброса метки: второй прогон в том же часе идёт в watchdog."""
@@ -413,7 +420,9 @@ class SingleMessage(PricingAlertTestCase):
         base = make_window(errors={"akparts": make_error(244)})
         det = pa._detect(cur, base, cfg)
         now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with mock.patch.object(pa, "_runs_phase2",
+        with mock.patch.object(pa, "_ch_provider_sites",
+                               side_effect=RuntimeError("нет сети")), \
+             mock.patch.object(pa, "_runs_phase2",
                                return_value=([], 0.0)) as p2:
             decision, _ = pa._handle_single(cur, base, det, cfg, TF, TT,
                                            pa._load_state(), now_s)
@@ -423,6 +432,41 @@ class SingleMessage(PricingAlertTestCase):
         self.assertEqual(p2.call_args.kwargs.get("provider")
                          or p2.call_args[0][2], "akparts")
         self.assertIn("следов akparts на сайтах не найдено", self.sent[0][1])
+
+    def test_handle_single_ch_sites_in_message(self):
+        cfg = full_config()
+        cur = make_window(errors={"akparts": make_error(770)})
+        base = make_window(errors={"akparts": make_error(244)})
+        det = pa._detect(cur, base, cfg)
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        rows = ["    optiparts.ru — ошибок 138/ч (норма 12/ч), "
+                "среднее 4.8 с (норма 1.2 с)"]
+        with mock.patch.object(pa, "_ch_provider_sites",
+                               return_value=rows), \
+             mock.patch.object(pa, "_runs_phase2") as p2:
+            decision, _ = pa._handle_single(cur, base, det, cfg, TF, TT,
+                                           pa._load_state(), now_s)
+
+        self.assertEqual(decision, "single_provider")
+        p2.assert_not_called()
+        self.assertIn("Влияние на поиск (akparts по сайтам):", self.sent[0][1])
+        self.assertIn("optiparts.ru", self.sent[0][1])
+
+    def test_rank_project_hits(self):
+        sites = {"1": "a.ru", "2": "b.ru"}
+        with mock.patch.object(pa, "_ch_provider_sites", new=_REAL_CH_SITES), \
+             mock.patch.object(pa, "_project_sites", return_value=sites), \
+             mock.patch.object(pa, "_grafana_query") as gq:
+            gq.side_effect = [
+                [("projectId", [1, 2]), ("n", [500, 500]),
+                 ("e", [100, 5]), ("avg_r", [5.0, 9.0])],
+                [("projectId", [1, 2]), ("n", [500, 500]),
+                 ("e", [10, 5]), ("avg_r", [1.0, 1.0])],
+            ]
+            rows = pa._ch_provider_sites(full_config(), "p", TF, TT)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("a.ru", rows[0])
+        self.assertIn("b.ru", rows[1])
 
     def test_handle_single_sites_disabled_means_no_section(self):
         cfg = full_config(single_provider_sites=False)
