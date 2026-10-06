@@ -92,6 +92,8 @@ MAX_SITES_IN_MSG = 8
 TREND_MAX_PROVIDERS = 3
 WATCHDOG_SEC = 900
 MAX_SNAPSHOT_HOURS = 72
+EVENTS_MAX_LINES = 20000  # ротация журнала: сверх — режем до половины
+EVENTS_KEEP_LINES = 10000
 PHASE2 = REPO / "detect_pricing_degradation.py"
 
 # Замеры длительности запросов ClickHouse за текущий запуск (для q_ms в журнале).
@@ -250,6 +252,24 @@ def _log_event(decision: str, cur: dict, base: dict, det: dict,
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError as e:
         print(f"{_ts()} не удалось записать журнал событий: {e}")
+        return
+    _rotate_events()
+
+
+def _rotate_events() -> None:
+    """Не даём журналу расти бесконечно: сверх лимита оставляем хвост."""
+    try:
+        lines = EVENTS_LOG.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    if len(lines) <= EVENTS_MAX_LINES:
+        return
+    try:
+        EVENTS_LOG.write_text(
+            "\n".join(lines[-EVENTS_KEEP_LINES:]) + "\n", encoding="utf-8")
+        print(f"{_ts()} журнал событий обрезан до {EVENTS_KEEP_LINES} строк")
+    except OSError as e:
+        print(f"{_ts()} не удалось обрезать журнал событий: {e}")
 
 
 def _grafana_query(cfg: dict, raw_query: str, t_from: int, t_to: int) -> list[tuple[str, list]]:

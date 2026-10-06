@@ -503,6 +503,26 @@ class SingleEventLog(PricingAlertTestCase):
         self.assertEqual(record["thresholds"]["single_max_n"],
                          cfg["single_provider_max_n"])
 
+    def test_rotate_events_trims_to_tail(self):
+        with mock.patch.object(pa, "EVENTS_MAX_LINES", 10), \
+             mock.patch.object(pa, "EVENTS_KEEP_LINES", 4):
+            pa.EVENTS_LOG.write_text(
+                "\n".join(f'{{"n": {i}}}' for i in range(12)) + "\n",
+                encoding="utf-8")
+            pa._rotate_events()
+            lines = pa.EVENTS_LOG.read_text(
+                encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(json.loads(lines[-1])["n"], 11)
+
+    def test_rotate_events_keeps_small_log(self):
+        with mock.patch.object(pa, "EVENTS_MAX_LINES", 10):
+            pa.EVENTS_LOG.write_text('{"n": 1}\n', encoding="utf-8")
+            pa._rotate_events()
+            self.assertEqual(
+                pa.EVENTS_LOG.read_text(encoding="utf-8").splitlines(),
+                ['{"n": 1}'])
+
 
 class SingleMain(PricingAlertTestCase):
     def run_main(self, cur, base, cfg):
