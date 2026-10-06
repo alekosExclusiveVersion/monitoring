@@ -50,9 +50,9 @@
   `single_provider_max_n` считается выходом за рамки яруса, а не восстановлением.
 - `monitoring/detect_pricing_degradation.py` — данные PSA через
   `common.paths.app_data_dir()` (кроссплатформенный каталог).
-- `db-clean/db_clean.py` — `--notify` шлёт события в B24/Telegram напрямую
-  (без macOS-агента corp-notify.sh); на Windows `DB_CLEAN_NOTIFY_ON_DELETE=1`
-  ограничивает уведомления фактическим удалением БД; RETRY-маркер под env;
+- `db-clean/db_clean.py` — `--notify` шлёт в B24/Telegram напрямую
+  (без macOS-агента corp-notify.sh) только фактическое удаление БД;
+  FAIL/dryrun/нули — в лог и Windows-тост; RETRY-маркер под env;
   B24-секреты — из Credential Manager, если нет `.env`.
 - `ts-b24/scripts/b24_client.py` — поддержал B24_BASE_URL/B24_WEBHOOK_TOKEN из env.
 

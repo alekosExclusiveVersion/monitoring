@@ -48,7 +48,6 @@ $env_map = @{
     DB_CLEAN_LOG              = "$LogDir\db-clean.log"
     DB_CLEAN_SIGNALS          = "$LogDir\corp-vpn-signals"
     DB_CLEAN_RETRY_MARKER     = "$LogDir\db-clean.retry"
-    DB_CLEAN_NOTIFY_ON_DELETE = "1"
     ALERTS_LOG                = "$LogDir\alerts.log"
 }
 foreach ($k in $env_map.Keys) {
