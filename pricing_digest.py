@@ -43,6 +43,23 @@ FMT = "%Y-%m-%d %H:%M:%S"
 DEFAULT_HOURS = 8
 MAX_PROVIDERS = 6
 MAX_TIMELINE = 10
+CHUNK_LIMIT = 3500  # лимиты TG (4096) с запасом; длинные сводки режем на части
+
+
+def _split_chunks(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
+    """Режет текст по строкам на чанки не длиннее limit."""
+    chunks, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        if len(cur) + len(line) > limit and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+        while len(cur) > limit:
+            chunks.append(cur[:limit])
+            cur = cur[limit:]
+    if cur:
+        chunks.append(cur)
+    return chunks or [""]
 
 DECISION_RU = {
     "incident": "инцидент",
@@ -569,11 +586,17 @@ def main(argv: list[str] | None = None) -> int:
         print("--- прод-вариант (B24/Telegram) ---")
         print(prod_text)
         return 0
+    chunks = _split_chunks(prod_text)
+    if len(chunks) > 1:
+        print(f"{_ts_now()} digest split into {len(chunks)} chunks "
+              f"({len(prod_text)} chars)")
     errors = []
-    for name, fn in (("b24", lambda: send_b24(prod_text)),
-                     ("telegram", lambda: send_telegram(prod_text))):
+    for name, fn in (("b24", send_b24), ("telegram", send_telegram)):
         try:
-            fn()
+            for i, chunk in enumerate(chunks):
+                if i:
+                    chunk = f"(продолжение {i + 1})\n{chunk}"
+                fn(chunk)
             print(f"{_ts_now()} delivered via {name}")
         except Exception as e:
             errors.append(f"{name}: {str(e)[:120]}")

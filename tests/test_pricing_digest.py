@@ -289,6 +289,16 @@ class DigestAggregateTestCase(unittest.TestCase):
         self.assertIn("Объём запросов", text)
         self.assertIn("×0.5", text)
 
+    def test_split_chunks_short_text_single(self):
+        self.assertEqual(pd._split_chunks("abc"), ["abc"])
+
+    def test_split_chunks_long_text_split_by_lines(self):
+        text = "x" * 3000 + "\n" + "y" * 2000 + "\n"
+        chunks = pd._split_chunks(text, limit=3500)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(all(len(c) <= 3500 for c in chunks))
+        self.assertEqual("".join(chunks), text)
+
     def test_digest_dry_run_does_not_send_or_save(self):
         with mock.patch.object(pd, "_load_events", return_value=[]), \
              mock.patch.object(pd, "send_b24") as sb, \
