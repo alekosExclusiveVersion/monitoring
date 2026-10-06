@@ -1,15 +1,17 @@
 ﻿# tasks-windows.ps1 — создание задач Планировщика Windows для мониторинга и db-clean.
 #
 # Задачи:
-#   tradesoft-pricing-alert     каждые 15 минут  — pricing_alert.py (мониторинг проценки)
+#   tradesoft-pricing-alert     каждые 15 минут  — pricing_alert.py --collect-only (сбор журнала)
+#   tradesoft-pricing-digest-*  09:00/15:00/21:00 — pricing_digest.py (сводка 3×/сутки, B24+Telegram)
 #   tradesoft-tg-support-reader ежечасно          — tg_support_alert.py (оповещения ts-support)
+#   tradesoft-b24-support-reader ежечасно         — b24_support_alert.py (оповещения B24 chat598)
 #   tradesoft-db-clean          ежедневно 21:00  — db_clean.py --commit --notify
 #
 # Все задачи выполняются через pythonw.exe (GUI-подсистема) — окна консоли не
 # появляются и не мешают работе за рабочим столом.
 #
-# На Windows db-clean отправляет уведомление только при фактическом удалении БД;
-# ошибки и пустые результаты остаются в db-clean.log.
+# На Windows db-clean шлёт в B24/Telegram только фактическое удаление БД;
+# FAIL/dryrun/нули — в db-clean.log и Windows-тост.
 #
 # Зависимости репозиториев на Windows (по умолчанию):
 #   %USERPROFILE%\Work\scripts\monitoring   — этот пакет + notify/pricing
@@ -70,8 +72,14 @@ $trigHourly = New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Hours 1)
 $trigDaily = New-ScheduledTaskTrigger -Daily -At "21:00"
 
-New-Task "tradesoft-pricing-alert" "`"$MonitoringRepo\pricing_alert.py`"" $trigAlert
+New-Task "tradesoft-pricing-alert" "`"$MonitoringRepo\pricing_alert.py`" --collect-only" $trigAlert
+foreach ($at in @("09:00", "15:00", "21:00")) {
+    $trigDigest = New-ScheduledTaskTrigger -Daily -At $at
+    $tag = $at.Replace(":", "")
+    New-Task "tradesoft-pricing-digest-$tag" "`"$MonitoringRepo\pricing_digest.py`"" $trigDigest
+}
 New-Task "tradesoft-tg-support-reader" "`"$MonitoringRepo\tg_support_alert.py`"" $trigHourly
+New-Task "tradesoft-b24-support-reader" "`"$MonitoringRepo\b24_support_alert.py`"" $trigHourly
 New-Task "tradesoft-db-clean" "`"$DbCleanRepo\db_clean.py`" --commit --notify" $trigDaily
 
 # --- retry db-clean: каждые 30 мин, пока стоит маркер ------------------------

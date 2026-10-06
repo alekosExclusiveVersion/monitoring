@@ -19,8 +19,10 @@
 
   | Задача | Расписание | Команда |
   |---|---|---|
-  | `tradesoft-pricing-alert` | каждые 15 мин | `pricing_alert.py` |
+  | `tradesoft-pricing-alert` | каждые 15 мин | `pricing_alert.py --collect-only` (только журнал; сразу шлётся лишь старт глобального инцидента) |
+  | `tradesoft-pricing-digest-0900/1500/2100` | ежедневно 09:00/15:00/21:00 | `pricing_digest.py` (сводка 3×/сутки, 0 запросов ClickHouse) |
   | `tradesoft-tg-support-reader` | ежечасно | `tg_support_alert.py` |
+  | `tradesoft-b24-support-reader` | ежечасно | `b24_support_alert.py` (скан B24 `chat598`, тот же движок разбора, отдельное состояние `logs\b24_support_*`) |
   | `tradesoft-db-clean` | ежедневно 21:00 | `db_clean.py --commit --notify` |
   | `tradesoft-db-clean-retry` | каждые 30 мин, пока стоит маркер | `Invoke-DbCleanRetry.ps1` → `db_clean.py --commit --notify` |
 
@@ -250,6 +252,7 @@
   обратную засылку проспанных окон не делает (как и на macOS).
 - **db-clean на Windows**: retry есть (`tradesoft-db-clean-retry` каждые
   30 мин через `Invoke-DbCleanRetry.ps1`, срабатывает по маркеру
-  `db-clean.retry`); `FAIL` (включая `FAIL precheck`: DNS/ping) уведомляется
-  всегда, `DB_CLEAN_NOTIFY_ON_DELETE=1` ограничивает только `ok`/`dryrun`;
-  повторные недоступности в retry тихие (`DB_CLEAN_RETRY=1`).
+  `db-clean.retry`); в B24/Telegram уходит только фактическое удаление БД,
+  `FAIL` (включая `FAIL precheck`: DNS/ping), `dryrun` и нули — в
+  `db-clean.log` и Windows-тост; повторные недоступности в retry тихие
+  (`DB_CLEAN_RETRY=1`, только лог).
