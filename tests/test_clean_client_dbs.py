@@ -39,6 +39,14 @@ class Candidates(unittest.TestCase):
         self.assertEqual(c.short_name(r"\\srv\share"), r"\\srv\share")
         self.assertEqual(c.short_name(r"\\srv\share\a.bak"), "a.bak")
 
+    def test_client_of(self):
+        root = r"\\aisql\share\БД клиентов"
+        self.assertEqual(
+            c.client_of(root + r"\[3219] zcar.com.ua\110827\f.bak", root),
+            "[3219] zcar.com.ua")
+        self.assertEqual(c.client_of(r"\\srv\share\a.bak", root), "")
+        self.assertEqual(c.client_of(r"C:\other\f.bak", root), "")
+
     def test_report_top10(self):
         top = [(10 * 1024 ** 3, r"\\srv\share\a.bak"),
                (512, r"\\srv\share\b.zip")]
@@ -50,6 +58,17 @@ class Candidates(unittest.TestCase):
         self.assertIn("Удалено: 2", text)
         self.assertIn("Топ-2", text)
         self.assertIn("a.bak", text)
+
+    def test_report_top10_shows_client(self):
+        root = r"\\aisql\share\БД клиентов"
+        top = [(10 * 1024 ** 3,
+                root + r"\[3219] zcar.com.ua\110827\autointelect.bak")]
+        text = c.build_report(dry_run=False, cutoff=datetime(2026, 7, 14),
+                              candidates=1, deleted=1,
+                              deleted_bytes=10 * 1024 ** 3,
+                              failed=[], skipped_dirs=0, top10=top,
+                              seconds=1, root=root)
+        self.assertIn("[3219] zcar.com.ua — autointelect.bak", text)
 
     def test_report_dryrun(self):
         text = c.build_report(dry_run=True, cutoff=datetime(2026, 7, 14),

@@ -184,6 +184,21 @@ def short_name(path: str) -> str:
     return name if name else path
 
 
+def client_of(path: str, root: str) -> str:
+    """Имя клиента = первый каталог под корнем шары; '' если путь вне корня."""
+    try:
+        first = os.path.relpath(path, root).split(os.sep)[0]
+    except ValueError:
+        return ""
+    return "" if first in ("..", ".") else first
+
+
+def sized_entry(size: int, path: str, root: str) -> str:
+    client = client_of(path, root)
+    label = f"{client} — {short_name(path)}" if client else short_name(path)
+    return f"• {fmt_size(size)} — {label}"
+
+
 def build_report(*, dry_run: bool, cutoff: datetime, candidates: int,
                  deleted: int, deleted_bytes: int, failed: list,
                  skipped_dirs: int, top10: list, seconds: float,
@@ -205,12 +220,14 @@ def build_report(*, dry_run: bool, cutoff: datetime, candidates: int,
         lines.append("")
         lines.append(f"Топ-{min(10, len(top10))} крупнейших:")
         for size, path in top10[:10]:
-            lines.append(f"• {fmt_size(size)} — {short_name(path)}")
+            lines.append(sized_entry(size, path, root))
     if failed:
         lines.append("")
         lines.append("Ошибки:")
         for path, err in failed[:10]:
-            lines.append(f"• {short_name(path)}: {err[:100]}")
+            client = client_of(path, root)
+            label = f"{client} — {short_name(path)}" if client else short_name(path)
+            lines.append(f"• {label}: {err[:100]}")
         if len(failed) > 10:
             lines.append(f"… и ещё {len(failed) - 10}")
     return "\n".join(lines)
