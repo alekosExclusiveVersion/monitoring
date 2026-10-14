@@ -6,6 +6,9 @@
 #   tradesoft-tg-support-reader ежечасно          — tg_support_alert.py (оповещения ts-support)
 #   tradesoft-b24-support-reader ежечасно         — b24_support_alert.py (оповещения B24 chat598)
 #   tradesoft-db-clean          ежедневно 21:00  — db_clean.py --commit --notify
+#   tradesoft-share-clean       еженедельно ВС 03:00 — clean_client_dbs.py --commit
+#     (шара \\aisql\share\БД клиентов: файлы старше 3 мес по маске
+#      bak/zip/rar/7z/backup/mdf/ldf + пустые папки; отчёт B24+Telegram)
 #
 # Все задачи выполняются через pythonw.exe (GUI-подсистема) — окна консоли не
 # появляются и не мешают работе за рабочим столом.
@@ -70,6 +73,7 @@ $trigAlert = New-ScheduledTaskTrigger -Once -At (Get-Date) `
 $trigHourly = New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Hours 1)
 $trigDaily = New-ScheduledTaskTrigger -Daily -At "21:00"
+$trigWeeklySun = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "03:00"
 
 New-Task "tradesoft-pricing-alert" "`"$MonitoringRepo\pricing_alert.py`" --collect-only" $trigAlert
 foreach ($at in @("09:00", "15:00", "21:00")) {
@@ -80,6 +84,7 @@ foreach ($at in @("09:00", "15:00", "21:00")) {
 New-Task "tradesoft-tg-support-reader" "`"$MonitoringRepo\tg_support_alert.py`"" $trigHourly
 New-Task "tradesoft-b24-support-reader" "`"$MonitoringRepo\b24_support_alert.py`"" $trigHourly
 New-Task "tradesoft-db-clean" "`"$DbCleanRepo\db_clean.py`" --commit --notify" $trigDaily
+New-Task "tradesoft-share-clean" "`"$MonitoringRepo\clean_client_dbs.py`" --commit" $trigWeeklySun
 
 # --- retry db-clean: каждые 30 мин, пока стоит маркер ------------------------
 # Маркер DB_CLEAN_RETRY_MARKER ставит db_clean.py при недоступности aisql /
