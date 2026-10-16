@@ -77,6 +77,17 @@ class Dictionaries(unittest.TestCase):
                      "работы завершены на p7ru3"):
             self.assertEqual(kind_of(text)["kind"], "restore", text)
 
+    def test_restore_resolution_markers(self):
+        cases = {
+            "устранили проблему на p7ru1": "restore",
+            "проблему устранили": "restore_noserver",
+            "разобрались с p7ru1": "restore",
+            "p7ru1 исправили": "restore",
+            "исправлено, p7ru1 работает": "restore",
+        }
+        for text, kind in cases.items():
+            self.assertEqual(kind_of(text)["kind"], kind, text)
+
     def test_problem_beats_restore(self):
         for text in ("p7ru3 не отвечает, но p5ru3 восстановлен",
                      "p7ru1 не восстановлен", "p7ru1 не онлайн",
@@ -85,6 +96,13 @@ class Dictionaries(unittest.TestCase):
 
 
 class ConfigSanity(unittest.TestCase):
+    def test_b24_config_parity_resolution_stems(self):
+        b24 = json.loads(
+            (Path(__file__).resolve().parent.parent / "b24_support_config.json")
+            .read_text(encoding="utf-8"))
+        for stem in ("устран", "разобрал", "исправ"):
+            self.assertIn(stem, b24["resolved"]["stems"], stem)
+
     def test_no_duplicates_within_lists(self):
         def check(path, values):
             seen = set()

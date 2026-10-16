@@ -3,8 +3,8 @@
 # Задачи:
 #   tradesoft-pricing-alert     каждые 15 минут  — pricing_alert.py --collect-only (сбор журнала)
 #   tradesoft-pricing-digest-*  09:00/15:00/21:00 — pricing_digest.py (сводка 3×/сутки, B24+Telegram)
-#   tradesoft-tg-support-reader ежечасно          — tg_support_alert.py (оповещения ts-support)
-#   tradesoft-b24-support-reader ежечасно         — b24_support_alert.py (оповещения B24 chat598)
+#   tradesoft-tg-support-reader каждые 10 минут   — tg_support_alert.py (оповещения ts-support)
+#   tradesoft-b24-support-reader каждые 10 минут  — b24_support_alert.py (оповещения B24 chat598)
 #   tradesoft-db-clean          ежедневно 21:00  — db_clean.py --commit --notify
 #   tradesoft-share-clean       еженедельно ВС 03:00 — clean_client_dbs.py --commit
 #     (шара \\aisql\share\БД клиентов: файлы старше 3 мес по маске
@@ -72,6 +72,8 @@ $trigAlert = New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Minutes 15)
 $trigHourly = New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Hours 1)
+$trig10min = New-ScheduledTaskTrigger -Once -At (Get-Date) `
+    -RepetitionInterval (New-TimeSpan -Minutes 10)
 $trigDaily = New-ScheduledTaskTrigger -Daily -At "21:00"
 $trigWeeklySun = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "03:00"
 
@@ -81,8 +83,8 @@ foreach ($at in @("09:00", "15:00", "21:00")) {
     $tag = $at.Replace(":", "")
     New-Task "tradesoft-pricing-digest-$tag" "`"$MonitoringRepo\pricing_digest.py`"" $trigDigest
 }
-New-Task "tradesoft-tg-support-reader" "`"$MonitoringRepo\tg_support_alert.py`"" $trigHourly
-New-Task "tradesoft-b24-support-reader" "`"$MonitoringRepo\b24_support_alert.py`"" $trigHourly
+New-Task "tradesoft-tg-support-reader" "`"$MonitoringRepo\tg_support_alert.py`"" $trig10min
+New-Task "tradesoft-b24-support-reader" "`"$MonitoringRepo\b24_support_alert.py`"" $trig10min
 New-Task "tradesoft-db-clean" "`"$DbCleanRepo\db_clean.py`" --commit --notify" $trigDaily
 New-Task "tradesoft-share-clean" "`"$MonitoringRepo\clean_client_dbs.py`" --commit" $trigWeeklySun
 

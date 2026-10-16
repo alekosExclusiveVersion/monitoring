@@ -439,6 +439,12 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
     stale = 0
     shadow = 0
     restored = 0
+    suppressed = 0
+    # Отложенные рассылки инцидентов: если дальше в том же батче придёт
+    # восстановление, инцидент подавляется (уже не актуален) и не уходит
+    # в другие чаты. Формат: (msg, servers, tag).
+    pending: list[tuple[dict, list[str], str]] = []
+    opened_this_batch: set[str] = set()
     portal = prj.load_config()
     limit = int(cfg.get("max_messages_per_run", 5))
     age_limit = int(cfg.get("max_message_age_minutes", 60) if max_age is None else max_age)
@@ -506,6 +512,14 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
             verdict = {"kind": "shadow", "hits": verdict["hits"],
                        "servers": [], "reason": "restore_noserver"}
             kind_out = "shadow"
+            # Безадресное восстановление в том же батче гасит безадресные
+            # инциденты: оба, скорее всего, об одном и том же.
+            dropped = [p for p in pending if not p[1]]
+            for p in dropped:
+                pending.remove(p)
+                suppressed += 1
+                log("подавлено (resolved-in-batch) -: безадресное "
+                    "восстановление в том же батче")
         if kind_out == "shadow":
             if dry_run:
                 log(f"DRY-RUN shadow ({verdict['reason']}): {text[:120]}")
@@ -538,16 +552,32 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
                 pass
         if kind_out == "restore":
             log(f"восстановление {signature} ({', '.join(verdict['hits'])}): {text[:120]}")
-            send(build_resolved(msg, servers, extended,
-                                want_projects(text, cfg, inferred), portal), dry_run)
+            closed_now = [s for s in servers if s in chain.get("servers", {})]
             for server in servers:
                 if server in chain.get("servers", {}):
                     chain["servers"][server]["closed"] = now.strftime(FMT)
-            restored += 1
+            dropped = [p for p in pending
+                       if set(p[1]) and set(p[1]) <= set(closed_now)]
+            for p in dropped:
+                pending.remove(p)
+                suppressed += 1
+                log(f"подавлено (resolved-in-batch) {','.join(p[1])}: "
+                    f"инцидент уже закрыт в том же батче")
+            if closed_now and set(closed_now) <= opened_this_batch:
+                log("восстановление без рассылки "
+                    "(инцидент из того же батча подавлен)")
+            else:
+                send(build_resolved(msg, servers, extended,
+                                    want_projects(text, cfg, inferred), portal), dry_run)
+                restored += 1
+                sent += 1
         else:
+            # Рассылку откладываем до конца батча: вдруг дальше в нём же
+            # лежит восстановление. Cooldown резервируем сразу, как раньше.
             tag = " (сервер из цепочки)" if inferred else ""
-            log(f"срабатывание {signature}{tag}: {text[:120]}")
-            send(build_message(msg, servers, extended, portal), dry_run)
+            log(f"срабатывание {signature}{tag} (отложено): {text[:120]}")
+            pending.append((msg, servers, tag))
+            opened_this_batch.update(servers)
             for server in servers:
                 entry = chain.setdefault("servers", {}).setdefault(server, {})
                 entry["since"] = now.strftime(FMT)
@@ -556,13 +586,18 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
                 entry.pop("closed", None)
         state["messages"][msg_id] = now.strftime(FMT)
         state["cooldown"][prefix + signature] = now.strftime(FMT)
-        sent += 1
-        if sent >= limit:
+        if sent + len(pending) >= limit:
             break
+    for msg_p, servers_p, tag_p in pending:
+        log(f"рассылка отложенного {','.join(servers_p) or '-'}{tag_p}")
+        send(build_message(msg_p, servers_p, extended, portal), dry_run)
+        sent += 1
     if stale:
         log(f"пропущено: старше {age_limit} мин — {stale}")
     if shadow:
         log(f"shadow-лог: {shadow} нераспознанных сообщений")
+    if suppressed:
+        log(f"подавлено resolved-in-batch: {suppressed}")
     log(f"уведомлений: {sent} (из них о восстановлении: {restored})")
     return sent, skipped, shadow
 
