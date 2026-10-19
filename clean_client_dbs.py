@@ -37,6 +37,8 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from notify import notify_all, render_plain
+
 BASE_DIR = Path(__file__).resolve().parent
 LOG_DIR = BASE_DIR / "logs"
 LOCK_FILE = LOG_DIR / "clean_client_dbs.lock"
@@ -179,9 +181,25 @@ def delete_with_retry(path: str, logger: logging.Logger) -> tuple[bool, str]:
 
 
 def fmt_size(num_bytes: int) -> str:
+    """Компактно: 312.4 ГБ / 88 ГБ (без хвостовых нулей)."""
     if num_bytes >= GB:
-        return f"{num_bytes / GB:.2f} ГБ"
-    return f"{num_bytes / MB:.1f} МБ"
+        value = f"{num_bytes / GB:.1f}"
+    else:
+        value = f"{num_bytes / MB:.1f}"
+        return f"{value} МБ" if value != "0.0" else "<0.1 МБ"
+    return f"{value.removesuffix('.0')} ГБ"
+
+
+def fmt_duration(seconds: float) -> str:
+    """12 с / 1 мин / 1 ч 5 мин."""
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total} с"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes} мин"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} ч {minutes} мин" if minutes else f"{hours} ч"
 
 
 def short_name(path: str) -> str:
@@ -200,9 +218,38 @@ def client_of(path: str, root: str) -> str:
 
 
 def sized_entry(size: int, path: str, root: str) -> str:
+    """Строка топа: размер · клиент · файл (жирный — размер и клиент)."""
     client = client_of(path, root)
-    label = f"{client} — {short_name(path)}" if client else short_name(path)
-    return f"• {fmt_size(size)} — {label}"
+    if client:
+        return f" **{fmt_size(size)}** · **{client}** · {short_name(path)}"
+    return f" **{fmt_size(size)}** · {short_name(path)}"
+
+
+def plural_files(count: int) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} файл"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return f"{count} файла"
+    return f"{count} файлов"
+
+
+def plural_dirs(count: int) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} папка"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return f"{count} папки"
+    return f"{count} папок"
+
+
+def plural_errors(count: int) -> str:
+    if count % 10 == 1 and count % 100 != 11:
+        return f"{count} ошибка"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return f"{count} ошибки"
+    return f"{count} ошибок"
+
+
+MAX_REPORT = 3000
 
 
 def build_report(*, dry_run: bool, cutoff: datetime, candidates: int,
@@ -210,33 +257,56 @@ def build_report(*, dry_run: bool, cutoff: datetime, candidates: int,
                  skipped_dirs: int, top10: list, seconds: float,
                  root: str, removed_dirs: int = 0,
                  retention_months: int = 3) -> str:
-    mode = "DRY-RUN (без удаления)" if dry_run else "Очистка БД клиентов aisql"
-    dir_word = "к удалению" if dry_run else "удалено"
-    lines = [
-        f"🧹 {mode}",
-        f"Путь: {root}",
-        f"{rule_text(cutoff, retention_months)} | Маска: bak/zip/rar/7z/backup/mdf/ldf",
-        (f"Кандидатов: {candidates} | Было бы удалено: {fmt_size(deleted_bytes)}"
-         if dry_run else
-         f"Кандидатов: {candidates} | Удалено: {deleted} ({fmt_size(deleted_bytes)})"),
-        f"Ошибок: {len(failed)} | Пропущено каталогов: {skipped_dirs} | Длит.: {seconds:.0f} с",
-        f"Пустых папок {dir_word}: {removed_dirs}",
-    ]
+    """Компактный отчёт: первая строка — весь смысл, детали ниже по мере надобности."""
+    if dry_run:
+        if candidates == 0 and not removed_dirs:
+            head = "✅ БД клиентов · **чисто** · удалять нечего"
+        else:
+            head = (f"🔍 **DRY-RUN** · БД клиентов · было бы удалено "
+                    f"**{plural_files(candidates)}** ({fmt_size(deleted_bytes)})")
+            if removed_dirs:
+                head += f" · **{plural_dirs(removed_dirs)}**"
+    elif deleted == 0 and not failed and not removed_dirs:
+        head = "✅ БД клиентов · **чисто** · 0 файлов · 0 папок"
+    else:
+        icon = "⚠️" if failed else "🧹"
+        head = f"{icon} БД клиентов · удалено **{plural_files(deleted)}**"
+        if deleted:
+            head += f" (**{fmt_size(deleted_bytes)}**)"
+        if removed_dirs:
+            head += f" · **{plural_dirs(removed_dirs)}**"
+        if failed:
+            head += f" · **{plural_errors(len(failed))}**"
+        head += f" · {fmt_duration(seconds)}"
+
+    lines = [head]
+    empty_run = (deleted == 0 and not failed and not removed_dirs
+                 and (not dry_run or candidates == 0))
+    if not empty_run:
+        lines.append("")
+        lines.append(f"{rule_text(cutoff, retention_months)}")
+        lines.append("Маска: bak zip rar 7z backup mdf ldf")
+    if skipped_dirs:
+        lines.append(f"Пропущено недоступных каталогов: {skipped_dirs}")
     if top10:
         lines.append("")
-        lines.append(f"Топ-{min(10, len(top10))} крупнейших:")
-        for size, path in top10[:10]:
+        lines.append("**Топ:**")
+        for size, path in top10[:5]:
             lines.append(sized_entry(size, path, root))
     if failed:
         lines.append("")
-        lines.append("Ошибки:")
-        for path, err in failed[:10]:
+        lines.append("**Ошибки:**")
+        for path, err in failed[:5]:
             client = client_of(path, root)
-            label = f"{client} — {short_name(path)}" if client else short_name(path)
-            lines.append(f"• {label}: {err[:100]}")
-        if len(failed) > 10:
-            lines.append(f"… и ещё {len(failed) - 10}")
-    return "\n".join(lines)
+            label = (f"**{client}** · {short_name(path)}" if client
+                     else short_name(path))
+            lines.append(f" {label} — {err[:80]}")
+        if len(failed) > 5:
+            lines.append(f" … и ещё {len(failed) - 5}")
+    text = "\n".join(lines)
+    if len(text) > MAX_REPORT:
+        text = text[:MAX_REPORT - 20].rstrip() + "\n… (обрезано)"
+    return text
 
 
 def delete_candidates(candidates: list[tuple[str, int, float]], *,
@@ -391,11 +461,11 @@ def main() -> int:
         logger.info("итог: кандидатов=%d удалено=%d папок=%d ошибок=%d\n%s",
                     len(candidates), deleted if not dry_run else 0,
                     len(dirs_done),
-                    len(failed) if not dry_run else 0, report)
+                    len(failed) if not dry_run else 0,
+                    render_plain(report))
 
         if not args.no_notify:
             try:
-                from notify import notify_all
                 for channel, status in notify_all("чистка БД", report).items():
                     logger.info("notify %s: %s", channel, status)
             except Exception as e:
