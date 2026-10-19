@@ -1318,14 +1318,21 @@ def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
         return 0
 
     if not state.get("active"):
-        if det["runtime"] or det["errors"]:
+        # В режиме коллектора старт инцидента шлётся только если включён
+        # digest_critical_immediate; иначе он уходит в сводку (журнал) и
+        # дорогие запросы (MySQL-скан, тренды) не выполняются.
+        send_now = (not quiet) or bool(cfg["digest_critical_immediate"])
+        if send_now and (det["runtime"] or det["errors"]):
             site_lines, top_to = _runs_phase2(cur_from, cur_to)
         else:
             site_lines, top_to = [], 0.0
-        _attach_trends(cfg, det, cur_from, cur_to)
-        lines = _build_message(det, cfg, cur_from, cur_to, top_to,
-                               site_lines=site_lines)
-        _notify(lines, "pricing-alert: проценка замедлилась")
+        if send_now:
+            _attach_trends(cfg, det, cur_from, cur_to)
+            lines = _build_message(det, cfg, cur_from, cur_to, top_to,
+                                   site_lines=site_lines)
+            _notify(lines, "pricing-alert: проценка замедлилась")
+        else:
+            print(f"{_ts()} инцидент стартовал, в дайджест")
         patch = {"active": True, "active_since": now_s, "last_notify": now_s,
                  "alerted_hours": 0}
         if full_label is not None:
@@ -1375,8 +1382,8 @@ def main(argv: list[str] | None = None) -> int:
 
     --collect-only: режим коллектора для дайджеста 3×/сутки (09/15/21 МСК):
     журнал/state пишутся как обычно, но отправляется только старт глобального
-    инцидента; эскалации, single и восстановления копятся в events.jsonl для
-    pricing_digest.py.
+    инцидента (если digest_critical_immediate); эскалации, single и
+    восстановления копятся в events.jsonl для pricing_digest.py.
     """
     import argparse
     ap = argparse.ArgumentParser(description="Мониторинг веб-проценки.")

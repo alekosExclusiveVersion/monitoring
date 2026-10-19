@@ -4,6 +4,7 @@
 Запуск: .venv\\Scripts\\python.exe -m unittest discover -s tests -v
 """
 
+import base64
 import sys
 import unittest
 from pathlib import Path
@@ -98,6 +99,78 @@ class ChunkText(unittest.TestCase):
             self.assertNotIn("**", render_telegram(ch))
             self.assertNotIn("**", render_b24(ch))
 
+    def test_link_not_split_between_chunks(self):
+        # Ссылка целиком влезает в чанк, но её начало приходится на границу
+        # резки — позиция сдвигается на «[[», чтобы URL не разорвался.
+        url = "https://g/" + "a" * 40
+        text = "x" * 50 + f" [[График|{url}]]"
+        chunks = _notify_mod.chunk_text(text, limit=100)
+
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunks), text)
+        for ch in chunks:
+            self.assertEqual(ch.count("[["), ch.count("]]"), ch[-40:])
+
+    def test_oversized_link_is_cut_but_text_kept(self):
+        # Ссылка длиннее лимита: разрезать её неизбежно, но текст не теряем.
+        url = "https://g/" + "a" * 300
+        text = f"[[График|{url}]]"
+        chunks = _notify_mod.chunk_text(text, limit=100)
+
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join(chunks), text)
+
+
+class TelegramTransport(unittest.TestCase):
+    def test_long_text_is_chunked(self):
+        sent = []
+
+        def recorder(text, token, chat, thread):
+            sent.append(text)
+
+        with mock.patch.object(_notify_mod, "secret_get", lambda name: "1"), \
+             mock.patch.object(_notify_mod, "_send_telegram_raw", recorder):
+            _notify_mod.send_telegram(
+                "\n".join(f"• **p{i}** — **×{i}**" for i in range(300)))
+
+        self.assertGreater(len(sent), 1)
+        for chunk in sent:
+            self.assertEqual(chunk.count("**") % 2, 0)
+            self.assertLessEqual(len(chunk), _notify_mod.CHUNK_LIMIT + 20)
+        self.assertTrue(sent[1].startswith("(продолжение 2)"))
+
+    def test_missing_thread_is_error_not_general(self):
+        # Без темы сообщение ушло бы в General — это ошибка, а не тихий откат.
+        def fake_secret(name):
+            if name == "opencode.tg-alert-thread":
+                raise RuntimeError("нет записи")
+            return "1"
+
+        env = {k: v for k, v in _notify_mod.os.environ.items()
+               if k != "TG_ALLOW_GENERAL"}
+        with mock.patch.object(_notify_mod, "secret_get", fake_secret), \
+             mock.patch.object(_notify_mod, "_send_telegram_raw",
+                               lambda *a: None), \
+             mock.patch.dict(_notify_mod.os.environ, env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "General"):
+                _notify_mod.send_telegram("текст")
+
+    def test_explicit_general_fallback(self):
+        def fake_secret(name):
+            if name == "opencode.tg-alert-thread":
+                raise RuntimeError("нет записи")
+            return "1"
+
+        sent = []
+        with mock.patch.object(_notify_mod, "secret_get", fake_secret), \
+             mock.patch.object(_notify_mod, "_send_telegram_raw",
+                               lambda text, *a: sent.append(text)), \
+             mock.patch.dict(_notify_mod.os.environ,
+                             {"TG_ALLOW_GENERAL": "1"}, clear=False):
+            _notify_mod.send_telegram("текст")
+
+        self.assertEqual(sent, ["текст"])
+
 
 class WindowsToastPs(unittest.TestCase):
     def test_winrt_full_typename(self):
@@ -128,13 +201,35 @@ class WindowsToastPs(unittest.TestCase):
              mock.patch.object(_notify_mod.os, "name", "nt"):
             with self.assertRaises(_Done):
                 _notify_mod.send_windows_toast("t", body)
-        import base64
         xml = base64.b64decode(captured["ps"].split("FromBase64String('")[1]
                                .split("'")[0]).decode("utf-8")
         self.assertIn("Проценка", xml)
         self.assertNotIn("**", xml)
         self.assertNotIn("[[", xml)
         self.assertIn("График: https://g/?a=1", xml)
+
+    def test_toast_long_body_cut_by_line(self):
+        captured = {}
+
+        class _Done(Exception):
+            pass
+
+        def fake_run(cmd, **kw):
+            captured["ps"] = cmd[-1]
+            raise _Done
+
+        body = "\n".join(f"строка {i:03d} " + "x" * 60 for i in range(100))
+        with mock.patch.object(_notify_mod.subprocess, "run", fake_run), \
+             mock.patch.object(_notify_mod.os, "name", "nt"):
+            with self.assertRaises(_Done):
+                _notify_mod.send_windows_toast("t", body)
+
+        xml = base64.b64decode(captured["ps"].split("FromBase64String('")[1]
+                               .split("'")[0]).decode("utf-8")
+        self.assertIn("\n…", xml)
+        self.assertLess(len(xml), _notify_mod.TOAST_LIMIT + 500)
+        # Обрезка по границе строки: последняя строка тела осталась целой.
+        self.assertTrue(xml.split("\n…")[0].endswith("x" * 60))
 
 
 if __name__ == "__main__":

@@ -79,6 +79,7 @@ def render_plain(text: str) -> str:
 
 TG_LIMIT = 4096
 CHUNK_LIMIT = 3500  # лимит Telegram с запасом на HTML-разметку
+TOAST_LIMIT = 3800  # тело Windows-тоста; длиннее — режем по строке
 
 
 def _balance_bold(chunks: list[str]) -> list[str]:
@@ -98,11 +99,27 @@ def _balance_bold(chunks: list[str]) -> list[str]:
     return out
 
 
+def _cut_pos(text: str, limit: int) -> int:
+    """Позиция разреза строки: не внутри ссылки [[текст|url]].
+
+    Если разрез пришёлся на ссылку, он переносится на её начало — чтобы
+    длинный URL не разорвался на два сообщения. Прогресс гарантирован:
+    вызывающая сторона режет по положительной позиции.
+    """
+    pos = min(limit, len(text))
+    open_idx = text.rfind("[[", 0, pos)
+    close_idx = text.rfind("]]", 0, pos)
+    if open_idx > close_idx and open_idx > 0:
+        return open_idx
+    return pos
+
+
 def chunk_text(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
     """Режет текст по строкам на чанки не длиннее limit.
 
     Границы корректируются так, чтобы пара **…** не разрывалась между
-    чанками (иначе в Telegram/B24 уедет непарный маркер)."""
+    чанками (иначе в Telegram/B24 уедет непарный маркер) и чтобы разрез
+    не попадал внутрь ссылки [[…]]."""
     chunks, cur = [], ""
     for line in text.splitlines(keepends=True):
         if len(cur) + len(line) > limit and cur:
@@ -110,8 +127,9 @@ def chunk_text(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
             cur = ""
         cur += line
         while len(cur) > limit:
-            chunks.append(cur[:limit])
-            cur = cur[limit:]
+            cut = _cut_pos(cur, limit)
+            chunks.append(cur[:cut])
+            cur = cur[cut:]
     if cur:
         chunks.append(cur)
     return _balance_bold(chunks) or [""]
@@ -176,8 +194,8 @@ def send_macos(title: str, body: str) -> None:
 def send_windows_toast(title: str, body: str) -> None:
     """Windows 10/11 всплывающий тост через WinRT, без внешних зависимостей.
 
-    Текст уходит как есть (включая диагностику вида «пропущенных замеров»):
-    тост сам сворачивает длинное тело, полный текст виден при раскрытии.
+    Тело длиннее TOAST_LIMIT режется по последней целой строке: тост не
+    раздувается, а текст не обрывается посреди слова.
     Работает в интерактивной сессии пользователя — в т.ч. из задачи
     планировщика, запущенной под тем же пользователем (pythonw.exe).
     """
@@ -187,10 +205,15 @@ def send_windows_toast(title: str, body: str) -> None:
     if os.name != "nt":
         raise RuntimeError("windows-toast доступен только на Windows")
     body = render_plain(body)
+    if len(body) > TOAST_LIMIT:
+        cut = body.rfind("\n", 0, TOAST_LIMIT)
+        # Режем по последней целой строке; если строк нет — по символу.
+        body = body[:cut].rstrip() if cut > TOAST_LIMIT // 2 else body[:TOAST_LIMIT]
+        body = body.rstrip() + "\n…"
     esc = _sax.escape
     xml = (
         "<toast><visual><binding template=\"ToastGeneric\">"
-        f"<text>{esc(title)}</text><text>{esc(body[:3800])}</text>"
+        f"<text>{esc(title)}</text><text>{esc(body)}</text>"
         "</binding></visual></toast>"
     )
     # Base64 без кавычек — безопасно встраивается в однокавычечную PS-строку.
@@ -239,6 +262,10 @@ def send_b24(text: str, dialog: str = B24_CHAT) -> None:
 
 
 def send_telegram(text: str) -> None:
+    """Отправляет текст; при превышении лимита режет его на части сам.
+
+    Вызывающему не нужно думать о лимите: chunk_text разложит текст по
+    строкам с балансировкой ** и без разрыва ссылок."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN") or secret_get("opencode.tg-alert-token")
     chat_id = (
         os.environ.get("TG_ALERT_CHAT_ID2")
@@ -250,8 +277,23 @@ def send_telegram(text: str) -> None:
         thread_id = secret_get("opencode.tg-alert-thread")
     except RuntimeError:
         pass
+    # Чат — форум: без темы Telegram кладёт сообщение в General («флудилку»).
+    # Поэтому отсутствие темы — ошибка, а не тихий откат в общий чат.
+    # Осознанный откат включается TG_ALLOW_GENERAL=1.
+    if not thread_id and not os.environ.get("TG_ALLOW_GENERAL"):
+        raise RuntimeError(
+            "opencode.tg-alert-thread не задан: сообщение ушло бы в General, "
+            "а не в тему «алерты». Задайте секрет темы или TG_ALLOW_GENERAL=1")
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN / TG_ALERT_CHAT_ID2 not set")
+    for index, chunk in enumerate(chunk_text(text)):
+        if index:
+            chunk = f"(продолжение {index + 1})\n{chunk}"
+        _send_telegram_raw(chunk, token, chat_id, thread_id)
+
+
+def _send_telegram_raw(text: str, token: str, chat_id: str,
+                       thread_id: str | None) -> None:
     payload = {"chat_id": chat_id, "text": render_telegram(text),
                "parse_mode": "HTML", "disable_web_page_preview": True}
     if thread_id:

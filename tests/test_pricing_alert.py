@@ -802,5 +802,92 @@ class HybridSchedule(PricingAlertTestCase):
                                             "providers": {}}), [])
 
 
+class CollectOnly(unittest.TestCase):
+    """--collect-only: старт инцидента — только при digest_critical_immediate."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pricing-collect-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.sent = []
+
+        for name in ("STATE", "EVENTS_LOG"):
+            self.addCleanup(setattr, pa, name, getattr(pa, name))
+        pa.STATE = self.tmp / "pricing_alert_state.json"
+        pa.EVENTS_LOG = self.tmp / "pricing_alert_events.jsonl"
+
+        notify = mock.patch.object(
+            pa, "_notify",
+            side_effect=lambda text, title: self.sent.append((title, text)))
+        notify.start()
+        self.addCleanup(notify.stop)
+
+    def run_main(self, argv, critical_immediate):
+        cfg = full_config(digest_critical_immediate=critical_immediate)
+        cur = make_window(runtime={n: make_runtime(20.0)
+                                   for n in ("a", "b", "c")})
+        base = make_window(runtime={n: make_runtime(5.0)
+                                    for n in ("a", "b", "c")})
+        self.phase2 = mock.patch.object(pa, "_runs_phase2",
+                                        return_value=([], 0.0))
+        self.trends = mock.patch.object(pa, "_attach_trends", return_value=None)
+        with (
+            mock.patch.object(pa, "_window_cur", return_value=cur),
+            mock.patch.object(pa, "_base_for", return_value=base),
+            mock.patch.object(pa, "_watchdog_counts",
+                              return_value={"n": 1000, "avg_t": 1.0}),
+            mock.patch.object(pa, "_refresh_registry_if_due",
+                              side_effect=lambda reg, cfg, now_s: reg),
+            mock.patch.object(pa, "_load_config", return_value=cfg),
+            self.phase2 as phase2,
+            self.trends as trends,
+        ):
+            rc = pa.main(argv)
+        return rc, phase2, trends
+
+    def test_critical_immediate_true_sends_start(self):
+        rc, phase2, trends = self.run_main(["--collect-only"], True)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.sent), 1)
+        phase2.assert_called_once()
+        trends.assert_called_once()
+        self.assertTrue(read_state()["active"])
+        self.assertEqual(read_decisions()[-1], "incident")
+
+    def test_critical_immediate_false_keeps_start_for_digest(self):
+        rc, phase2, trends = self.run_main(["--collect-only"], False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.sent, [])
+        # Дорогие запросы (MySQL, тренды) не выполняются без отправки.
+        phase2.assert_not_called()
+        trends.assert_not_called()
+        self.assertTrue(read_state()["active"])
+        self.assertEqual(read_decisions()[-1], "incident")
+
+    def test_normal_run_ignores_flag(self):
+        rc, _, _ = self.run_main([], False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.sent), 1)
+
+
+class FallbackLog(unittest.TestCase):
+    def test_fallback_is_plain_text(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pricing-fallback-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "alerts.log"
+
+        with mock.patch.dict(pa.os.environ, {"ALERTS_LOG": str(path)}):
+            pa._write_fallback(
+                "⚠️ **Проценка** · [[График|https://g/?a=1&b=2]]")
+
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("pricing-alert:", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("[[", text)
+        self.assertIn("График: https://g/?a=1&b=2", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
