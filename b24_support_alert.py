@@ -100,18 +100,23 @@ def _b24_link(msg: dict) -> str:
     return f"B24 chat598 · msg {msg_id}" if msg_id else ""
 
 
+def _relabel(text: str) -> str:
+    """ts-support → b24-support в заголовке (формат с ** и старый без)."""
+    if "**ts-support**" in text:
+        return text.replace("**ts-support**", f"**{SOURCE}**", 1)
+    return text.replace("ts-support ·", f"{SOURCE} ·", 1)
+
+
 def _wrap_builders() -> None:
     orig_message = t.build_message
     orig_resolved = t.build_resolved
 
     def build_message(msg, servers, extended, portal):
-        return orig_message(msg, servers, extended, portal).replace(
-            "ts-support ·", f"{SOURCE} ·", 1)
+        return _relabel(orig_message(msg, servers, extended, portal))
 
     def build_resolved(msg, servers, extended, include_projects, portal):
-        return orig_resolved(
-            msg, servers, extended, include_projects, portal).replace(
-            "ts-support ·", f"{SOURCE} ·", 1)
+        return _relabel(orig_resolved(
+            msg, servers, extended, include_projects, portal))
 
     t.build_message = build_message
     t.build_resolved = build_resolved

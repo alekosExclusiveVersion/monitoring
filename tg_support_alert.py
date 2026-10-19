@@ -8,6 +8,14 @@
 добавляется блок «Затронутые проекты» из портала Projects
 (prj_active_projects): в одном уведомлении только эти серверы.
 
+Формат уведомления: «эмодзи **ts-support** · **серверы** · время», ниже
+**автор:** текст сообщения, затем блок проектов с выделенным ярлыком и
+строкой «**Сообщение:** <ссылка>». Разметка **…** нейтральная — notify.py
+рендерит её как [b]…[/b] в B24 и <b>…</b> в Telegram. Двойная звёздочка
+в тексте автора превращается в одинарную, чтобы не ломать пары маркеров.
+Длинные уведомления режутся notify.chunk_text() по строкам с переносом
+непарного ** в следующий чанк.
+
 Сообщения не от «своих» авторов уведомлений не дают: подходит username из
 author_usernames либо пометка из author_marks (по умолчанию «Сис. админ») в
 username, first_name, last_name автора или в начале текста — регистр и точки не
@@ -63,7 +71,7 @@ from pathlib import Path
 
 import msg_parse
 import prj_active_projects as prj
-from notify import notify_all, secret_get
+from notify import CHUNK_LIMIT, chunk_text, notify_all, render_plain, secret_get
 from tg_support_read import (
     TOKEN_SERVICE,
     api,
@@ -78,7 +86,7 @@ SENT_FILE = BASE_DIR / "logs" / "tg_support_sent.json"
 LOCK_FILE = BASE_DIR / "logs" / "tg_support.lock"
 LOG_FILE = BASE_DIR / "logs" / "tg_support_alert.log"
 FMT = "%Y-%m-%d %H:%M:%S"
-MAX_TEXT = 3500
+MAX_TEXT = CHUNK_LIMIT
 STALE_LOCK_SEC = 3600
 PLURAL_HINTS = ("серверы", "сервера", "проекты онлайн", "сайты работают")
 
@@ -351,53 +359,84 @@ def too_old(msg: dict, max_age: int) -> int | None:
     return int(age) if age > max_age else None
 
 
+def _literal(text: str) -> str:
+    """Текст пользователя не должен ломать нашу разметку **…**.
+
+    Двойная звёздочка из сообщения превращается в одинарную: смысл сохраняется,
+    а пара маркеров нашего рендера остаётся целой (иначе чанкинг и B24-рендер
+    могли бы «съесть» кусок текста)."""
+    return str(text or "").replace("**", "*")
+
+
+def _bold_header(block: str) -> str:
+    """Первую строку блока проектов делаем ярлыком: **Затронутые проекты (…)**:"""
+    head, sep, rest = block.partition("\n")
+    if not head:
+        return block
+    if head.startswith("**") and head.count("**") % 2 == 0:
+        return block
+    if head.endswith(":"):
+        head = "**" + head[:-1] + "**:"
+    elif ":" in head:
+        label, _, tail = head.partition(":")
+        head = f"**{label}**:{tail}"
+    else:
+        head = f"**{head}**"
+    return head + sep + rest
+
+
 def projects_block(server: str, portal: dict, extended: bool, fallback: str) -> str:
     try:
         projects = prj.sort_projects(
             prj.projects_for_server(server, portal, extended=extended), portal
         )
     except RuntimeError as e:
-        return f"{fallback} ({server}): список недоступен — {e}"
-    return prj.format_block(server, projects, portal.get("scope", "active"), portal)
+        return f"**{fallback}** ({server}): список недоступен — {e}"
+    return _bold_header(
+        prj.format_block(server, projects, portal.get("scope", "active"), portal))
+
+
+def _title(icon: str, servers: list[str], stamp: str, fallback: str,
+           tail: str = "") -> str:
+    who = ", ".join(servers) if servers else fallback
+    return f"{icon} **ts-support** · **{who}** · {stamp}{tail}"
 
 
 def build_message(msg: dict, servers: list[str], extended: bool, portal: dict) -> str:
     stamp = datetime.fromtimestamp(msg.get("date", 0)).strftime(FMT)
-    title = "ts-support · " + (", ".join(servers) if servers else "инцидент")
-    lines = [f"⚠️ {title} · {stamp}", "", f"{author_name(msg)}: {msg.get('text', '')}"]
+    lines = [_title("⚠️", servers, stamp, "инцидент"), "",
+             f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
     for server in servers:
         lines.append("")
         lines.append(projects_block(server, portal, extended, "Затронутые проекты"))
     link = message_link(msg)
     if link:
-        lines += ["", f"Сообщение: {link}"]
+        lines += ["", f"**Сообщение:** {link}"]
     return "\n".join(lines)
 
 
 def build_resolved(msg: dict, servers: list[str], extended: bool,
                    include_projects: bool, portal: dict) -> str:
     stamp = datetime.fromtimestamp(msg.get("date", 0)).strftime(FMT)
-    title = "ts-support · " + (", ".join(servers) if servers else "восстановление")
-    lines = [f"✅ {title} · {stamp} · онлайн", "",
-             f"{author_name(msg)}: {msg.get('text', '')}"]
+    lines = [_title("✅", servers, stamp, "восстановление", " · онлайн"), "",
+             f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
     if include_projects:
         for server in servers:
             lines.append("")
             lines.append(projects_block(server, portal, extended, "Проекты"))
     link = message_link(msg)
     if link:
-        lines += ["", f"Сообщение: {link}"]
+        lines += ["", f"**Сообщение:** {link}"]
     return "\n".join(lines)
 
 
 def send(text: str, dry_run: bool) -> None:
     if dry_run:
-        log("DRY-RUN:\n" + text)
+        log("DRY-RUN:\n" + render_plain(text))
         return
-    for index in range(0, len(text), MAX_TEXT):
-        chunk = text[index:index + MAX_TEXT]
+    for index, chunk in enumerate(chunk_text(text, MAX_TEXT)):
         if index:
-            chunk = f"(продолжение {index // MAX_TEXT + 1})\n{chunk}"
+            chunk = f"(продолжение {index + 1})\n{chunk}"
         for channel, status in notify_all("ts-support", chunk).items():
             log(f"  {channel}: {status}")
 

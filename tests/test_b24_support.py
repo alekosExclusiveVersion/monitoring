@@ -138,7 +138,7 @@ class BuildersWrap(unittest.TestCase):
                "from": {"username": "u"}, "text": "p7ru1 не отвечает"}
         text = t.build_message(msg, ["p7ru1"], False,
                                {"scope": "active"})
-        self.assertIn("b24-support ·", text)
+        self.assertIn("**b24-support**", text)
         self.assertNotIn("ts-support", text)
         self.assertIn("B24 chat598 · msg 5", text)
 
