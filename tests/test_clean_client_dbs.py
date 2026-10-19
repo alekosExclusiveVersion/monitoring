@@ -92,6 +92,27 @@ class Candidates(unittest.TestCase):
         self.assertIn("созданные до 14 июля 2026", text)
         self.assertNotIn("Cutoff", text)
 
+    def test_scan_candidates(self):
+        import logging
+        logger = logging.getLogger("test-scan")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "client" / "1").mkdir(parents=True)
+            old = root / "client" / "1" / "old.bak"
+            new = root / "client" / "new.bak"
+            other = root / "client" / "old.txt"
+            old.write_bytes(b"1234")
+            new.write_bytes(b"12")
+            other.write_bytes(b"1")
+            cutoff = datetime(2026, 7, 14).timestamp()
+            os.utime(old, (cutoff - 86400, cutoff - 86400))
+            os.utime(other, (cutoff - 86400, cutoff - 86400))
+            os.utime(new, (cutoff + 86400, cutoff + 86400))
+            found, skipped = c.scan_candidates(
+                root, cutoff, frozenset({".bak"}), logger)
+            self.assertEqual(skipped, 0)
+            self.assertEqual([p for p, _, _ in found], [str(old)])
+
     def test_remove_empty_dirs_bottom_up(self):
         import logging
         logger = logging.getLogger("test-rmdir")

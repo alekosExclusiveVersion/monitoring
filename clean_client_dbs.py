@@ -119,8 +119,11 @@ def release_lock() -> None:
     LOCK_FILE.unlink(missing_ok=True)
 
 
-def iter_files(root: Path, logger: logging.Logger):
-    """Один проход по дереву стеком; недоступные каталоги пропускаются."""
+def scan_candidates(root: Path, cutoff_ts: float, mask: frozenset,
+                    logger: logging.Logger) -> tuple[list[tuple[str, int, float]], int]:
+    """Один проход по дереву стеком: кандидаты на удаление + число пропущенных
+    каталогов. Недоступные каталоги/файлы не роняют прогон."""
+    candidates: list[tuple[str, int, float]] = []
     skipped_dirs = 0
     stack = [root]
     while stack:
@@ -142,11 +145,14 @@ def iter_files(root: Path, logger: logging.Logger):
                     except OSError as e:
                         logger.warning("skip file stat %s: %s", entry.path, e)
                         continue
-                    yield entry.path, stat.st_size, stat.st_mtime
+                    ext = os.path.splitext(entry.name)[1]
+                    if is_candidate(ext, stat.st_mtime, cutoff_ts, mask):
+                        candidates.append(
+                            (entry.path, stat.st_size, stat.st_mtime))
             except OSError as e:
                 logger.warning("skip entry %s: %s", entry.path, e)
                 continue
-    return skipped_dirs
+    return candidates, skipped_dirs
 
 
 def is_candidate(ext: str, mtime: float, cutoff_ts: float, mask: frozenset) -> bool:
@@ -233,6 +239,39 @@ def build_report(*, dry_run: bool, cutoff: datetime, candidates: int,
     return "\n".join(lines)
 
 
+def delete_candidates(candidates: list[tuple[str, int, float]], *,
+                      dry_run: bool, logger: logging.Logger,
+                      csv_path: Path) -> tuple[int, int, list, list]:
+    """Удаляет кандидатов от мелких к крупным, пишет CSV-инвентарь.
+
+    Возвращает (удалено_шт, удалено_байт, ошибки, [(размер, путь)] удалённых).
+    """
+    deleted = 0
+    deleted_bytes = 0
+    failed: list[tuple[str, str]] = []
+    removed: list[tuple[int, str]] = []
+    with csv_path.open("w", newline="", encoding="utf-8") as csv_fh:
+        writer = csv.writer(csv_fh)
+        writer.writerow(["path", "size_bytes", "mtime", "status", "error"])
+        for path, size, mtime in candidates:
+            mtime_s = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+            if dry_run:
+                writer.writerow([path, size, mtime_s, "dry-run", ""])
+                continue
+            ok, err = delete_with_retry(path, logger)
+            if ok:
+                deleted += 1
+                deleted_bytes += size
+                removed.append((size, path))
+                writer.writerow([path, size, mtime_s, "deleted", err])
+                logger.info("OK %s | %s", fmt_size(size), path)
+            else:
+                failed.append((path, err))
+                writer.writerow([path, size, mtime_s, "fail", err])
+                logger.error("FAIL %s: %s", path, err)
+    return deleted, deleted_bytes, failed, removed
+
+
 def remove_empty_dirs(root: Path, *, dry_run: bool,
                       logger: logging.Logger) -> tuple[list[str], list[tuple[str, str]]]:
     """Проход снизу вверх: удаляет пустые каталоги под root (сам root не трогаем).
@@ -304,67 +343,19 @@ def main() -> int:
                 dry_run, root, cutoff.date(), sorted(mask))
 
     t0 = time.time()
-    candidates: list[tuple[str, int, float]] = []
-    skipped_dirs = 0
     try:
         # --- скан (один проход) ---
         t_scan = time.time()
-        stack = [Path(root)]
-        while stack:
-            current = stack.pop()
-            try:
-                with os.scandir(current) as entries:
-                    batch = list(entries)
-            except OSError as e:
-                skipped_dirs += 1
-                logger.warning("skip dir %s: %s", current, e)
-                continue
-            for entry in batch:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
-                    elif entry.is_file(follow_symlinks=False):
-                        try:
-                            stat = entry.stat(follow_symlinks=False)
-                        except OSError as e:
-                            logger.warning("skip file stat %s: %s", entry.path, e)
-                            continue
-                        ext = os.path.splitext(entry.name)[1]
-                        if is_candidate(ext, stat.st_mtime, cutoff_ts, mask):
-                            candidates.append((entry.path, stat.st_size, stat.st_mtime))
-                except OSError as e:
-                    logger.warning("skip entry %s: %s", entry.path, e)
-                    continue
+        candidates, skipped_dirs = scan_candidates(
+            Path(root), cutoff_ts, mask, logger)
         logger.info("скан: %d кандидатов за %.0f с (пропущено каталогов: %d)",
                     len(candidates), time.time() - t_scan, skipped_dirs)
 
         # удаление от мелких к крупным — прогресс виден сразу
         candidates.sort(key=lambda c: c[1])
-        deleted = 0
-        deleted_bytes = 0
-        failed: list[tuple[str, str]] = []
-        removed_for_top: list[tuple[int, str]] = []
-
         csv_path = LOG_DIR / f"clean_client_dbs_{run_id}.csv"
-        with csv_path.open("w", newline="", encoding="utf-8") as csv_fh:
-            writer = csv.writer(csv_fh)
-            writer.writerow(["path", "size_bytes", "mtime", "status", "error"])
-            for path, size, mtime in candidates:
-                mtime_s = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-                if dry_run:
-                    writer.writerow([path, size, mtime_s, "dry-run", ""])
-                    continue
-                ok, err = delete_with_retry(path, logger)
-                if ok:
-                    deleted += 1
-                    deleted_bytes += size
-                    removed_for_top.append((size, path))
-                    writer.writerow([path, size, mtime_s, "deleted", err])
-                    logger.info("OK %s | %s", fmt_size(size), path)
-                else:
-                    failed.append((path, err))
-                    writer.writerow([path, size, mtime_s, "fail", err])
-                    logger.error("FAIL %s: %s", path, err)
+        deleted, deleted_bytes, failed, removed_for_top = delete_candidates(
+            candidates, dry_run=dry_run, logger=logger, csv_path=csv_path)
 
         # --- пустые папки (снизу вверх, корень не трогаем) ---
         t_dirs = time.time()
@@ -383,25 +374,19 @@ def main() -> int:
         failed.extend(dirs_failed)
 
         if dry_run:
-            dry_bytes = sum(c[1] for c in candidates)
-            top = sorted(candidates, key=lambda c: c[1], reverse=True)
-            top10 = [(s, p) for p, s, _ in top]
-            report = build_report(
-                dry_run=True, cutoff=cutoff, candidates=len(candidates),
-                deleted=dry_bytes, deleted_bytes=dry_bytes, failed=[],
-                skipped_dirs=skipped_dirs, top10=top10,
-                seconds=time.time() - t0, root=root,
-                removed_dirs=len(dirs_done),
-                retention_months=args.retention_months)
+            total_bytes = sum(c[1] for c in candidates)
+            top10 = sorted(((s, p) for p, s, _ in candidates), reverse=True)
         else:
+            total_bytes = deleted_bytes
             top10 = sorted(removed_for_top, reverse=True)
-            report = build_report(
-                dry_run=False, cutoff=cutoff, candidates=len(candidates),
-                deleted=deleted, deleted_bytes=deleted_bytes, failed=failed,
-                skipped_dirs=skipped_dirs, top10=top10,
-                seconds=time.time() - t0, root=root,
-                removed_dirs=len(dirs_done),
-                retention_months=args.retention_months)
+        report = build_report(
+            dry_run=dry_run, cutoff=cutoff, candidates=len(candidates),
+            deleted=len(candidates) if dry_run else deleted,
+            deleted_bytes=total_bytes, failed=failed,
+            skipped_dirs=skipped_dirs, top10=top10,
+            seconds=time.time() - t0, root=root,
+            removed_dirs=len(dirs_done),
+            retention_months=args.retention_months)
 
         logger.info("итог: кандидатов=%d удалено=%d папок=%d ошибок=%d\n%s",
                     len(candidates), deleted if not dry_run else 0,
