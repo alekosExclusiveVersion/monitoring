@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Кроссплатформенные каналы уведомлений: macOS-баннер, B24-чат, Telegram-комната.
 
+Тексты собираются с нейтральной разметкой и рендерятся под каждый канал:
+  [[текст|url]]  — ссылка: B24 → [url=…]…[/url], Telegram → <a href>, plain → «текст: url»;
+  **текст**      — жирный:  B24 → [b]…[/b],           Telegram → <b>…</b>, plain → маркеры сняты.
+Маркеры ** не пересекают перевод строки, поэтому разбиение длинного текста
+на части не рвёт пару. В plain-каналы (баннер, Windows-тост, лог-фолбэк)
+жирный не уходит — только чистый текст. Для длинных сообщений есть
+chunk_text(): режет по строкам с лимитом и переносит непарный ** в
+следующий чанк.
+
 Секреты:
   macOS    — Keychain через ~/bin/keychain-get;
   Windows  — Credential Manager через keyring (win_secrets.py);
@@ -34,14 +43,17 @@ SECRET_NS = "opencode"
 # Нейтральная разметка ссылок в текстах уведомлений: [[текст|url]].
 # Рендерится под канал: B24 — BBCode, Telegram — HTML-анкор, остальные — plain.
 LINK_RE = re.compile(r"\[\[([^|\]]+)\|([^\]]+)\]\]")
+# Жирный в нейтральной разметке: **текст** (не пересекает перевод строки —
+# так разбиение длинной сводки на чанки не рвёт пару маркеров).
+BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
 
 
 def render_b24(text: str) -> str:
-    """[[текст|url]] → [url=...]...[/url] (BBCode чата B24)."""
-    return LINK_RE.sub(r"[url=\2]\1[/url]", text)
+    """[[текст|url]] → [url=...]...[/url], **текст** → [b]текст[/b] (BBCode)."""
+    return BOLD_RE.sub(r"[b]\1[/b]", LINK_RE.sub(r"[url=\2]\1[/url]", text))
 
 
-def render_telegram(text: str) -> str:
+def _render_tg_links(text: str) -> str:
     """[[текст|url]] → <a href> (parse_mode=HTML); остальное экранируется."""
     parts = LINK_RE.split(text)
     out = []
@@ -55,9 +67,54 @@ def render_telegram(text: str) -> str:
     return "".join(out)
 
 
+def render_telegram(text: str) -> str:
+    """**текст** → <b>текст</b> поверх экранированного HTML-текста со ссылками."""
+    return BOLD_RE.sub(r"<b>\1</b>", _render_tg_links(text))
+
+
 def render_plain(text: str) -> str:
-    """[[текст|url]] → 'текст: url' (баннеры, лог-фолбэк)."""
-    return LINK_RE.sub(r"\1: \2", text)
+    """[[текст|url]] → 'текст: url', **текст** → 'текст' (баннеры, лог, тост)."""
+    return BOLD_RE.sub(r"\1", LINK_RE.sub(r"\1: \2", text))
+
+
+TG_LIMIT = 4096
+CHUNK_LIMIT = 3500  # лимит Telegram с запасом на HTML-разметку
+
+
+def _balance_bold(chunks: list[str]) -> list[str]:
+    """Переносит непарный ** из конца чанка в начало следующего."""
+    out: list[str] = []
+    carry = ""
+    for ch in chunks:
+        ch = carry + ch
+        carry = ""
+        if ch.count("**") % 2:
+            idx = ch.rfind("**")
+            carry, ch = ch[idx:], ch[:idx]
+        if ch:
+            out.append(ch)
+    if carry:
+        out.append(carry)
+    return out
+
+
+def chunk_text(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
+    """Режет текст по строкам на чанки не длиннее limit.
+
+    Границы корректируются так, чтобы пара **…** не разрывалась между
+    чанками (иначе в Telegram/B24 уедет непарный маркер)."""
+    chunks, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        if len(cur) + len(line) > limit and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += line
+        while len(cur) > limit:
+            chunks.append(cur[:limit])
+            cur = cur[limit:]
+    if cur:
+        chunks.append(cur)
+    return _balance_bold(chunks) or [""]
 
 
 def _env_secret(service: str) -> str | None:
@@ -129,6 +186,7 @@ def send_windows_toast(title: str, body: str) -> None:
 
     if os.name != "nt":
         raise RuntimeError("windows-toast доступен только на Windows")
+    body = render_plain(body)
     esc = _sax.escape
     xml = (
         "<toast><visual><binding template=\"ToastGeneric\">"

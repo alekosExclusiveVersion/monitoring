@@ -212,7 +212,7 @@ class DigestAggregateTestCase(unittest.TestCase):
         self.assertEqual(agg["watchdog_errors"], 1)
         text = pd.build_digest(agg, start, now)
         self.assertIn("тихо", text.lower())
-        self.assertIn("пропущенных замеров: 1", text)
+        self.assertIn("Пропущенных замеров: 1", text)
         self.assertNotIn("разборов журнала", text)
         self.assertNotIn("тихих разборов", text)
 
@@ -245,11 +245,11 @@ class DigestAggregateTestCase(unittest.TestCase):
         self.assertIn("25.6 с", text)
         self.assertIn("норма 0.6 с", text)
         self.assertIn("p95 50 с", text)
-        self.assertIn("47% ошибочных", text)
+        self.assertIn("**47%**", text)
         self.assertIn("норма 13.4%", text)
         self.assertIn("замеров 581", text)
-        self.assertIn("эпизодов 1", text)
-        self.assertIn("Хроника событий", text)
+        self.assertIn("1 эпизод", text)
+        self.assertIn("**Хроника**", text)
         self.assertIn("одиночный сбой", text)
 
     def test_incident_entries_aggregated(self):
@@ -292,6 +292,67 @@ class DigestAggregateTestCase(unittest.TestCase):
     def test_split_chunks_short_text_single(self):
         self.assertEqual(pd._split_chunks("abc"), ["abc"])
 
+    def test_summary_keeps_silent_and_recovery_counts(self):
+        now = datetime.now()
+        start = now - timedelta(hours=12)
+        recs = []
+        for hours, decision in ((10, "single_provider"),
+                                (9, "single_provider_silent"),
+                                (8, "single_provider_recovery"),
+                                (7, "single_provider")):
+            recs.append(event(
+                (now - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S"),
+                decision,
+                suppressed={"errors": {"entries": [
+                    {"provider": "pwrs_ru", "pct": 30.0}]}}))
+        agg = pd._aggregate(recs, start)
+        text = pd.build_digest(agg, start, now, verbose=False)
+
+        self.assertIn("одиночных сбоев **2**", text)
+        self.assertIn("тихих 1", text)
+        self.assertIn("восстановлений 1", text)
+        self.assertIn("поставщиков 1", text)
+
+    def test_summary_counts_are_bold(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [event((now - timedelta(hours=2)).strftime(
+            "%Y-%m-%d %H:%M:%S"), "incident", recoveries=0,
+            signals={"runtime": [], "errors": [],
+                     "volume": {"fired": True, "ratio": 0.5,
+                                "cur": 500, "base": 1000}})]
+        agg = pd._aggregate(recs, start)
+        text = pd.build_digest(agg, start, now, verbose=False)
+
+        self.assertIn("инцидентов **1**", text)
+        self.assertIn("обвалов объёма **1**", text)
+
+    def test_split_chunks_keep_bold_pairs_balanced(self):
+        line = "• **p1** — 25.6 с, норма 0.6 с, p95 50 с, **×40**, 581 замер\n"
+        text = line * 200
+        chunks = pd._split_chunks(text, limit=1000)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertEqual(ch.count("**") % 2, 0, ch[-80:])
+        self.assertEqual("".join(chunks), text)
+
+    def test_digest_has_no_markup_left_after_plain_render(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [
+            event((now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                  "single_provider",
+                  suppressed={"errors": {"entries": [
+                      {"provider": "akparts", "pct": 47.0,
+                       "base_pct": 13.4, "n": 581}]}}),
+        ]
+        agg = pd._aggregate(recs, start)
+        prod = pd.build_digest(agg, start, now, verbose=False)
+        plain = pa.render_plain(prod)
+        self.assertNotIn("**", plain)
+        self.assertNotIn("[[", plain)
+        self.assertIn("akparts", plain)
+
     def test_split_chunks_long_text_split_by_lines(self):
         text = "x" * 3000 + "\n" + "y" * 2000 + "\n"
         chunks = pd._split_chunks(text, limit=3500)
@@ -316,8 +377,8 @@ class DigestAggregateTestCase(unittest.TestCase):
                    "watchdog_error")], start)
         full = pd.build_digest(agg, start, now, verbose=True)
         prod = pd.build_digest(agg, start, now, verbose=False)
-        self.assertIn("пропущенных замеров", full)
-        self.assertNotIn("пропущенных замеров", prod)
+        self.assertIn("Пропущенных замеров", full)
+        self.assertNotIn("Пропущенных замеров", prod)
         self.assertIn("тихо", prod.lower())
 
     def test_prod_variant_keeps_incidents(self):
@@ -331,6 +392,55 @@ class DigestAggregateTestCase(unittest.TestCase):
         prod = pd.build_digest(agg, start, now, verbose=False)
         self.assertIn("p1", prod)
         self.assertNotIn("пропущенных замеров", prod)
+
+    def test_prod_variant_hides_eligibility_line(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [event((now - timedelta(hours=2)).strftime(
+            "%Y-%m-%d %H:%M:%S"), "incident",
+            eligible={"runtime": 246, "errors": 242},
+            signals={"runtime": [{"provider": "p1", "ratio": 4.0}],
+                     "errors": [], "volume": {"fired": False}})]
+        agg = pd._aggregate(recs, start)
+        full = pd.build_digest(agg, start, now, verbose=True)
+        prod = pd.build_digest(agg, start, now, verbose=False)
+        self.assertIn("Под наблюдением", full)
+        self.assertNotIn("Под наблюдением", prod)
+
+    def test_prod_timeline_is_shorter(self):
+        now = datetime.now()
+        start = now - timedelta(hours=12)
+        recs = [event((now - timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S"),
+                      "single_provider",
+                      suppressed={"errors": {"entries": [
+                          {"provider": f"p{h}", "pct": 30.0}]}})
+                for h in range(10, 0, -1)]
+        agg = pd._aggregate(recs, start)
+        full = pd.build_digest(agg, start, now, verbose=True)
+        prod = pd.build_digest(agg, start, now, verbose=False)
+        self.assertIn(f"последние {pd.MAX_TIMELINE} из", full)
+        self.assertIn(f"последние {pd.MAX_TIMELINE_PROD} из", prod)
+        self.assertLess(prod.count("\n• "), full.count("\n• "))
+
+    def test_digest_bold_markup_present(self):
+        now = datetime.now()
+        start = now - timedelta(hours=6)
+        recs = [event((now - timedelta(hours=2)).strftime(
+            "%Y-%m-%d %H:%M:%S"), "incident",
+            signals={"runtime": {"n": 1, "providers": ["p1"],
+                                 "entries": [{"provider": "p1", "cur": 40.0,
+                                              "base": 1.0, "p95": 45.0,
+                                              "ratio": 40.0, "n": 100}]},
+                     "errors": {"n": 0, "providers": []},
+                     "volume": {"fired": False}})]
+        agg = pd._aggregate(recs, start)
+        text = pd.build_digest(agg, start, now, verbose=False)
+        self.assertIn("**Проценка · сводка**", text)
+        self.assertIn("**Итог:**", text)
+        self.assertIn("**Замедления**", text)
+        self.assertIn("• **p1**", text)
+        self.assertIn("**×40**", text)
+        self.assertEqual(text.count("**") % 2, 0)
 
 
 if __name__ == "__main__":

@@ -14,11 +14,14 @@ logs/pricing_alert_events.jsonl, а этот скрипт агрегирует �
 "YYYY-MM-DD HH:MM:SS". --dry-run печатает и не шлёт/не двигает state.
 
 Формат:
-  📊 Проценка · сводка 15:00–21:00: Итог (счётчики), детализация по
-  поставщикам языком техспеца (текущее vs норма, p95, кратность, % ошибок
-  500+, число замеров, эпизоды, впервые/последний), просадки объёма,
-  хроника событий периода, ссылки на графики.
-  Пустой период — короткое «✅ Тихо» (видно что дайджест жив).
+  📊 Проценка · сводка 15:00–21:00: Итог одной строкой (счётчики), затем
+  детализация по поставщикам языком техспеца (текущее vs норма, p95,
+  кратность, % ошибок 500+, число замеров, эпизоды, время первого/последнего
+  сигнала), просадки объёма, хроника событий периода, ссылки на графики.
+  Заголовки секций и имена поставщиков выделены **жирным**: notify.py
+  рендерит его как [b]…[/b] в B24 и <b>…</b> в Telegram, а в баннере/тосте/
+  логе снимает маркеры.
+  Пустой период — короткое «✅ Проценка · тихо» (видно, что дайджест жив).
 
 Запуск Windows (см. windows/tasks-windows.ps1):
   .venv\\Scripts\\python.exe pricing_digest.py
@@ -36,30 +39,18 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 import pricing_alert as pa
-from notify import send_b24, send_telegram
+from notify import chunk_text, render_plain, send_b24, send_telegram
 
 DIGEST_STATE = REPO / "logs" / "pricing_digest_state.json"
 FMT = "%Y-%m-%d %H:%M:%S"
 DEFAULT_HOURS = 8
 MAX_PROVIDERS = 6
 MAX_TIMELINE = 10
-CHUNK_LIMIT = 3500  # лимиты TG (4096) с запасом; длинные сводки режем на части
+MAX_TIMELINE_PROD = 5  # в B24/Telegram хроника короче: полная — в локальном тексте
 
+# Чанкинг с балансировкой жирного общий с другими уведомлениями.
+_split_chunks = chunk_text
 
-def _split_chunks(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
-    """Режет текст по строкам на чанки не длиннее limit."""
-    chunks, cur = [], ""
-    for line in text.splitlines(keepends=True):
-        if len(cur) + len(line) > limit and cur:
-            chunks.append(cur)
-            cur = ""
-        cur += line
-        while len(cur) > limit:
-            chunks.append(cur[:limit])
-            cur = cur[limit:]
-    if cur:
-        chunks.append(cur)
-    return chunks or [""]
 
 DECISION_RU = {
     "incident": "инцидент",
@@ -78,60 +69,60 @@ def _ru_decision(dec: str) -> str:
 
 
 def _fmt_int(n) -> str:
-    try:
-        return f"{int(n):,}".replace(",", " ")
-    except (TypeError, ValueError):
-        return str(n)
+    """Целое с разделителем тысяч (1356211 → '1 356 211'); общий с pricing_alert."""
+    return pa._fmt_int(n)
 
 
 def _fmt_num(x):
-    """Число без лишних нулей: 25.6 → '25.6', 50.0 → '50'."""
-    try:
-        f = float(x)
-    except (TypeError, ValueError):
-        return str(x)
-    return str(int(f)) if f == int(f) else str(round(f, 1))
+    """Число без лишних нулей: 25.6 → '25.6', 50.0 → '50' (общий с pricing_alert)."""
+    return pa._num(x)
+
+
+def _plural(n, one: str, few: str, many: str) -> str:
+    """Склонение по количеству (1 эпизод, 2 эпизода, 5 эпизодов)."""
+    return pa._plural(n, one, few, many)
 
 
 def _fmt_rt_line(name: str, d: dict) -> str:
-    """Строка техспецу: времена, норма, p95, кратность, замеры, эпизоды."""
-    bit = f"{name}: "
+    """Строка техспецу: времена/кратность, затем служебное (замеры, эпизоды)."""
+    bit = f"**{name}** — "
     if d.get("cur") is not None and d.get("base") is not None:
-        bit += (f"{_fmt_num(d['cur'])} с "
-                f"(норма {_fmt_num(d['base'])} с")
+        bit += (f"{_fmt_num(d['cur'])} с, норма {_fmt_num(d['base'])} с")
         if d.get("p95") is not None:
             bit += f", p95 {_fmt_num(d['p95'])} с"
-        bit += f", ×{_fmt_num(d.get('ratio', 0))})"
+        bit += f", **×{_fmt_num(d.get('ratio', 0))}**"
     elif d.get("ratio"):
-        bit += f"замедление до ×{_fmt_num(d['ratio'])} к норме"
+        bit += f"замедление до **×{_fmt_num(d['ratio'])}** к норме"
     else:
         bit += "сигнал без метрик"
-    if d.get("n") is not None:
-        bit += f", замеров {_fmt_int(d['n'])}"
-    bit += f", эпизодов {d.get('hits', 1)}"
-    if d.get("first"):
-        bit += f", впервые {_short_ts(d['first'])}"
-    if d.get("last") and d.get("last") != d.get("first"):
-        bit += f", последний {_short_ts(d['last'])}"
-    return bit
+    return bit + _fmt_extra(d)
 
 
 def _fmt_err_line(name: str, d: dict) -> str:
-    bit = f"{name}: "
+    bit = f"**{name}** — "
     if d.get("pct") is not None:
-        bit += f"{_fmt_num(d['pct'])}% ошибочных"
+        bit += f"**{_fmt_num(d['pct'])}%** ошибочных"
         if d.get("base_pct") is not None:
-            bit += f" (норма {_fmt_num(d['base_pct'])}%)"
+            bit += f", норма {_fmt_num(d['base_pct'])}%"
     else:
         bit += "сигнал без метрик"
+    return bit + _fmt_extra(d)
+
+
+def _fmt_extra(d: dict) -> str:
+    """Хвост строки: замеры, эпизоды, время первого/последнего сигнала."""
+    parts = []
     if d.get("n") is not None:
-        bit += f", замеров {_fmt_int(d['n'])}"
-    bit += f", эпизодов {d.get('hits', 1)}"
+        parts.append(f"замеров {_fmt_int(d['n'])}")
+    hits = d.get("hits", 1)
+    if hits:
+        parts.append(f"{hits} {_plural(hits, 'эпизод', 'эпизода', 'эпизодов')}")
     if d.get("first"):
-        bit += f", впервые {_short_ts(d['first'])}"
-    if d.get("last") and d.get("last") != d.get("first"):
-        bit += f", последний {_short_ts(d['last'])}"
-    return bit
+        first = _short_ts(d["first"])
+        last = _short_ts(d["last"]) if d.get("last") else ""
+        parts.append(f"с {first} до {last}" if last and last != first
+                     else f"в {first}")
+    return (" · " + ", ".join(parts)) if parts else ""
 
 
 def _ts_now() -> str:
@@ -259,6 +250,24 @@ def _bump_err(store: dict, entry: dict, ts: str) -> None:
 
 def _short_ts(ts: str) -> str:
     return ts[11:16] if len(ts) >= 16 else ts
+
+
+def _short_window(win: str, ts: str) -> str:
+    """'18 октября 19:00–20:00 МСК' → '19:00–20:00', если дата совпадает с ts.
+
+    В хронике события идут подряд: полная дата в каждом окне только шумит.
+    Окно другого дня остаётся как есть (без «МСК» — она и так в заголовке).
+    """
+    if not win:
+        return ""
+    day = ts[:10]
+    try:
+        d = datetime.strptime(day, "%Y-%m-%d")
+    except (ValueError, TypeError):
+        return win.removesuffix(" МСК")
+    prefix = f"{d.day} {pa.RU_MONTHS_GEN[d.month - 1]} "
+    return win[len(prefix):].removesuffix(" МСК") if win.startswith(prefix) \
+        else win.removesuffix(" МСК")
 
 
 def _aggregate(events: list[dict],
@@ -423,85 +432,91 @@ def build_digest(agg: dict, start: datetime, end: datetime,
                  verbose: bool = True) -> str:
     """Текст сводки. verbose=False — прод-вариант для B24/Telegram: только
     суть (были инциденты или нет), без диагностики мониторинга
-    (пропущенные замеры). verbose=True — полный текст для macOS-баннера
-    и лога/консоли."""
+    (пропущенные замеры, число поставщиков под наблюдением) и с короткой
+    хроникой. verbose=True — полный текст для macOS-баннера и лога/консоли."""
     period = _format_period(start, end)
     noisy = (agg["incidents"] + agg["escalations"] + agg["single_events"] +
              agg["single_recoveries"] + agg["recoveries"] + agg["volume_drops"])
     if not noisy and not agg["single_providers"]:
-        lines = [f"✅ Проценка · тихо · {period}",
+        lines = [f"✅ **Проценка · тихо** · {period}",
                  "",
-                 "  • глобальных инцидентов и одиночных сбоев не было."]
+                 "Глобальных инцидентов и одиночных сбоев не было."]
         if verbose and agg["watchdog_errors"]:
             tail = (f" (последний {agg['watchdog_last'][11:16]})"
                     if len(agg["watchdog_last"]) >= 16 else "")
-            lines.append(f"  • пропущенных замеров: "
+            lines.append(f"Пропущенных замеров: "
                          f"{agg['watchdog_errors']}{tail} — единичные сбои "
                          f"опроса Grafana, не инциденты проценки")
         lines += ["",
                   *_dashboard_links_period(start, end)]
         return "\n".join(lines)
 
-    lines = [f"📊 Проценка · сводка · {period}", "", "Итог"]
+    lines = [f"📊 **Проценка · сводка** · {period}"]
+    summary = []
     if agg["incidents"]:
-        lines.append(f"  • глобальных инцидентов: {agg['incidents']}")
+        summary.append(f"инцидентов **{agg['incidents']}**")
     if agg["escalations"]:
-        lines.append(f"  • продлений/активных окон: {agg['escalations']}")
+        summary.append(f"продлений/активных окон **{agg['escalations']}**")
     if agg["recoveries"]:
-        lines.append(f"  • восстановлений: {agg['recoveries']}")
+        summary.append(f"восстановлений **{agg['recoveries']}**")
     if agg["single_events"] or agg["single_providers"]:
         n = len(agg["single_providers"])
-        lines.append(f"  • одиночных сбоев: событий {agg['single_events']} "
-                     f"(тихих повторов {agg['single_silent']}, "
-                     f"восстановлений {agg['single_recoveries']}, "
-                     f"поставщиков {n})")
+        extra = []
+        if agg["single_silent"]:
+            extra.append(f"тихих {agg['single_silent']}")
+        if agg["single_recoveries"]:
+            extra.append(f"восстановлений {agg['single_recoveries']}")
+        extra.append(f"поставщиков {n}")
+        summary.append(f"одиночных сбоев **{agg['single_events']}** "
+                       f"({', '.join(extra)})")
     if agg["volume_drops"]:
-        lines.append(f"  • обвалов объёма: {agg['volume_drops']}")
+        summary.append(f"обвалов объёма **{agg['volume_drops']}**")
+    if summary:
+        lines += ["", "**Итог:** " + ", ".join(summary)]
     if verbose and agg["watchdog_errors"]:
         tail = (f" (последний {agg['watchdog_last'][11:16]})"
                 if len(agg["watchdog_last"]) >= 16 else "")
-        lines.append(f"  • пропущенных замеров: "
+        lines.append(f"Пропущенных замеров: "
                      f"{agg['watchdog_errors']}{tail}")
 
     elig = agg.get("eligible_max") or {}
-    if elig.get("runtime") or elig.get("errors"):
-        lines.append(f"  • под наблюдением (макс. за период): "
+    if verbose and (elig.get("runtime") or elig.get("errors")):
+        lines.append(f"Под наблюдением (макс. за период): "
                      f"{elig.get('runtime', 0)} по времени ответа / "
                      f"{elig.get('errors', 0)} по ошибкам")
 
     if agg["rt_detail"]:
-        lines += ["", "Замедления · глобальные сигналы (худшее за период):"]
+        lines += ["", "**Замедления** · худшее за период"]
         for name, d in sorted(agg["rt_detail"].items(),
                               key=lambda kv: -kv[1]["ratio"])[:MAX_PROVIDERS]:
-            lines.append("  • " + _fmt_rt_line(name, d))
+            lines.append("• " + _fmt_rt_line(name, d))
     elif agg["providers_runtime"]:
-        lines += ["", "Замедления · глобальные сигналы (метрик в журнале "
-                      "нет — записи до детализации):"]
+        lines += ["", "**Замедления** · метрик в журнале нет "
+                      "(записи до детализации)"]
         for name, ratio in sorted(agg["providers_runtime"].items(),
                                   key=lambda kv: -kv[1])[:MAX_PROVIDERS]:
             hits = agg["incident_providers"].get(name, 0)
-            lines.append(f"  • {name}: замедление до ×{ratio:.0f} к норме, "
+            lines.append(f"• **{name}** — до **×{ratio:.0f}** к норме, "
                          f"эпизодов {hits}")
 
     if agg["err_detail"]:
-        lines += ["", "Ошибки 500+ · глобальные сигналы (худшее за период):"]
+        lines += ["", "**Ошибки 500+** · худшее за период"]
         for name, d in sorted(agg["err_detail"].items(),
                               key=lambda kv: -kv[1]["pct"])[:MAX_PROVIDERS]:
-            lines.append("  • " + _fmt_err_line(name, d))
+            lines.append("• " + _fmt_err_line(name, d))
     elif agg["providers_errors"]:
-        lines += ["", "Ошибки 500+ · глобальные сигналы (метрик в журнале "
-                      "нет — записи до детализации):"]
+        lines += ["", "**Ошибки 500+** · метрик в журнале нет "
+                      "(записи до детализации)"]
         for name, pct in sorted(agg["providers_errors"].items(),
                                 key=lambda kv: -kv[1])[:MAX_PROVIDERS]:
             hits = agg["incident_providers"].get(name, 0)
-            lines.append(f"  • {name}: ошибки 500+ до {pct:.0f}%, "
+            lines.append(f"• **{name}** — до **{pct:.0f}%**, "
                          f"эпизодов {hits}")
 
     single_names = [n for n in dict.fromkeys(
         list(agg["single_rt"]) + list(agg["single_err"]))]
     if single_names or agg["single_providers"]:
-        lines += ["", "Одиночные · ниже порога глобальности "
-                      "(1–2 поставщика, не инцидент):"]
+        lines += ["", "**Одиночные** · ниже порога глобальности"]
         shown = 0
         for name in sorted(
                 single_names,
@@ -515,33 +530,35 @@ def build_digest(agg: dict, start: datetime, end: datetime,
                 parts.append(_fmt_rt_line(name, agg["single_rt"][name]))
             if name in agg["single_err"]:
                 parts.append(_fmt_err_line(name, agg["single_err"][name]))
-            lines.append("  • " + "; ".join(parts))
+            lines.append("• " + "; ".join(parts))
         rest = [n for n in agg["single_providers"] if n not in single_names]
         for name in sorted(rest,
                            key=lambda n: -agg["single_providers"][n]
                            )[:max(0, MAX_PROVIDERS - shown)]:
-            lines.append(f"  • {name}: упоминаний в журнале "
+            lines.append(f"• **{name}** — упоминаний в журнале "
                          f"{agg['single_providers'][name]} (без метрик)")
 
     if agg["volume_events"]:
-        lines += ["", "Объём запросов (просадки):"]
+        lines += ["", "**Объём запросов**"]
         for ev in agg["volume_events"][:MAX_PROVIDERS]:
-            bit = f"×{ev['ratio']}" if ev.get("ratio") is not None else "просадка"
+            bit = f"**×{ev['ratio']}**" if ev.get("ratio") is not None else "просадка"
             wrap = ""
             if ev.get("cur") is not None and ev.get("base") is not None:
                 wrap = (f" ({_fmt_int(ev['cur'])} вместо "
                         f"{_fmt_int(ev['base'])})")
-            lines.append(f"  • {_short_ts(ev['ts'])}: объём {bit}{wrap}")
+            lines.append(f"• {_short_ts(ev['ts'])} — {bit}{wrap}")
 
     if agg["timeline"]:
-        lines += ["", f"Хроника событий (последние "
-                      f"{min(MAX_TIMELINE, len(agg['timeline']))} "
-                      f"из {len(agg['timeline'])}):"]
-        for ev in agg["timeline"][-MAX_TIMELINE:]:
+        limit = MAX_TIMELINE if verbose else MAX_TIMELINE_PROD
+        shown = min(limit, len(agg["timeline"]))
+        lines += ["", f"**Хроника** · последние {shown} "
+                      f"из {len(agg['timeline'])}"]
+        for ev in agg["timeline"][-limit:]:
             tail = f" — {ev['note']}" if ev["note"] else ""
-            win = f" [окно {ev['window']}]" if ev["window"] else ""
-            lines.append(f"  • {_short_ts(ev['ts'])} "
-                         f"{_ru_decision(ev['dec'])}{tail}{win}")
+            win = _short_window(ev["window"], ev["ts"])
+            win_txt = f" [{win}]" if win else ""
+            lines.append(f"• {_short_ts(ev['ts'])} "
+                         f"{_ru_decision(ev['dec'])}{tail}{win_txt}")
 
     lines += ["", *_dashboard_links_period(start, end)]
     return "\n".join(lines)
@@ -580,11 +597,11 @@ def main(argv: list[str] | None = None) -> int:
     # Локально (Windows-тост, macOS-баннер, лог) — полный текст с диагностикой.
     prod_text = build_digest(agg, start, end, verbose=False)
     full_text = build_digest(agg, start, end, verbose=True)
-    print(full_text)
+    print(render_plain(full_text))
     if args.dry_run:
         print(f"\n[dry-run] событий: {agg['total']}, state не изменён")
         print("--- прод-вариант (B24/Telegram) ---")
-        print(prod_text)
+        print(render_plain(prod_text))
         return 0
     chunks = _split_chunks(prod_text)
     if len(chunks) > 1:

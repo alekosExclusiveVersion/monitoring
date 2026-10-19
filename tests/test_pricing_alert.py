@@ -352,6 +352,91 @@ class SingleState(PricingAlertTestCase):
         self.assertEqual(saved["single_last_notify"], "")
 
 
+class MessageFormat(PricingAlertTestCase):
+    """Разметка **…** в текстах: заголовки, имена, худшие числа."""
+
+    def _incident(self):
+        cfg = full_config()
+        cur = make_window(
+            runtime={n: make_runtime(25.0) for n in ("a", "b", "c")},
+            errors={n: make_error(500) for n in ("a", "b", "c")},
+        )
+        base = make_window(
+            runtime={n: make_runtime(5.0) for n in ("a", "b", "c")},
+            errors={n: make_error(20) for n in ("a", "b", "c")},
+        )
+        return cfg, pa._detect(cur, base, cfg)
+
+    def test_incident_headline_and_worst_numbers_bold(self):
+        cfg, det = self._incident()
+        body = pa._build_message(det, cfg, TF, TT, top_timeouts=8)
+
+        self.assertTrue(body.startswith("\u26a0\ufe0f **Веб-проценка замедлилась**"))
+        self.assertIn("**Итог:**", body)
+        self.assertIn("**×5**", body)          # худшая кратность в итоге
+        self.assertIn("**50%**", body)         # худшая доля ошибок в итоге
+        self.assertIn("**Медленные поставщики**", body)
+        self.assertIn("**Ошибки 500+**", body)
+        self.assertEqual(body.count("**") % 2, 0, "непарные маркеры жирного")
+
+    def test_incident_provider_name_and_ratio_bold(self):
+        cfg, det = self._incident()
+        body = pa._build_message(det, cfg, TF, TT)
+        line = next(ln for ln in body.splitlines() if "• **a**" in ln)
+
+        self.assertIn("**a**", line)
+        self.assertIn("**×5**", line)
+        self.assertIn("p95 50 с", line)        # числа без хвостовых нулей
+        self.assertNotIn("50.0 с", line)
+
+    def test_escalation_headline_bold(self):
+        cfg, det = self._incident()
+        head = ("\u26a0\ufe0f **Веб-проценка замедлена уже 3 ч** "
+                "· с 19 октября 09:00 МСК")
+        body = pa._build_message(det, cfg, TF, TT, 0.0, headline=head)
+        self.assertTrue(body.startswith(head))
+
+    def test_single_message_bold_labels(self):
+        cfg = full_config()
+        det = pa._detect(
+            make_window(errors={"akparts": make_error(770)}),
+            make_window(errors={"akparts": make_error(244)}),
+            cfg,
+        )
+        body = pa._build_single_message(det, cfg, TF, TT, ["akparts"], 42,
+                                        active_now=12, site_sections=[])
+
+        self.assertIn("**Отдельный поставщик деградировал**", body)
+        self.assertIn("• **akparts**", body)
+        self.assertIn("**Не глобальная деградация:**", body)
+        self.assertIn("**Влияние на поиск**", body)
+        self.assertEqual(body.count("**") % 2, 0)
+
+    def test_recovery_message_bold(self):
+        cur = make_window(runtime={"a": make_runtime(2.0)},
+                          errors={"a": make_error(50)})
+        base = make_window(runtime={"a": make_runtime(0.9)},
+                           errors={"a": make_error(5)})
+        body = pa._build_recovery_message(cur, base, full_config(), TF, TT)
+
+        self.assertIn("**Веб-проценка восстановлена**", body)
+        self.assertIn("**Итог:**", body)
+        self.assertIn("ошибки 500+ **5%**", body)
+        self.assertEqual(body.count("**") % 2, 0)
+
+    def test_single_recovery_bold_provider(self):
+        body = pa._build_single_recovery_message(TF, TT, ["akparts"])
+        self.assertIn("**Поставщик восстановлен**", body)
+        self.assertIn("**akparts**", body)
+
+    def test_dashboard_links_on_one_line(self):
+        body = pa._build_single_recovery_message(TF, TT, ["akparts"])
+        link_lines = [ln for ln in body.splitlines() if "viewPanel" in ln]
+        self.assertEqual(len(link_lines), 1)
+        self.assertIn("viewPanel=25", link_lines[0])
+        self.assertIn("viewPanel=27", link_lines[0])
+
+
 class SingleMessage(PricingAlertTestCase):
     def test_two_provider_message_and_plural_form(self):
         cfg = full_config(single_provider_max_n=2)
@@ -396,11 +481,11 @@ class SingleMessage(PricingAlertTestCase):
         )
         body = pa._build_single_message(
             det, cfg, TF, TT, ["akparts"], 180,
-            site_sections=["Влияние на поиск (таймауты akparts по сайтам):",
-                           "    autodoc.ru (db1) ×6 к норме (132/ч)"])
+            site_sections=["**Влияние на поиск** · akparts",
+                           "• **autodoc.ru** (db1) — ×6 к норме, 132/ч"])
 
-        self.assertIn("Влияние на поиск (таймауты akparts по сайтам):", body)
-        self.assertIn("autodoc.ru (db1)", body)
+        self.assertIn("**Влияние на поиск** · akparts", body)
+        self.assertIn("autodoc.ru", body)
 
     def test_sites_section_empty_means_no_traces(self):
         cfg = full_config()
@@ -449,7 +534,8 @@ class SingleMessage(PricingAlertTestCase):
 
         self.assertEqual(decision, "single_provider")
         p2.assert_not_called()
-        self.assertIn("Влияние на поиск (akparts по сайтам):", self.sent[0][1])
+        self.assertIn("**Влияние на поиск** · akparts", self.sent[0][1])
+
         self.assertIn("optiparts.ru", self.sent[0][1])
 
     def test_rank_project_hits(self):

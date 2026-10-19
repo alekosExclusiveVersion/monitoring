@@ -49,6 +49,16 @@ single_provider_silent, single_provider_recovery.
 при уведомлении запускает тот же скан с --provider: секция «Влияние на поиск»
 показывает сайты, где таймауты именно этого поставщика (wl_provider).
 
+Формат сообщений (общий стиль для всех каналов):
+  заголовок «эмодзи + суть · окно МСК», затем «**Итог:**» одной строкой
+  (счётчики и худшие значения), затем короткие секции-ярлыки жирным
+  (Медленные поставщики, Ошибки 500+, Объём запросов, Таймауты на БД,
+  Влияние на поиск) со строками «• имя — метрика, метрика» и ссылками
+  на дашборд одной строкой в конце.
+  Жирным выделяются только заголовки, имена поставщиков/сайтов/БД и худшие
+  числа (×N, %). Разметка **…** нейтральная: notify.py рендерит её как
+  [b]…[/b] в B24 и <b>…</b> в Telegram, а в баннере/тосте/логе снимает.
+
 Секреты: Grafana-логин/пароль, Telegram-токен/чат — через secret_get()
 (macOS Keychain / Windows Credential Manager / SEC_* env).
 
@@ -87,8 +97,8 @@ CH_PASSWORD = "opencode.grafana.password"
 WINDOW_SEC = 3600
 SHIFT_SEC = 86400
 MIN_PROVIDER_N = 50
-MAX_PROVIDERS_IN_MSG = 6
-MAX_SITES_IN_MSG = 8
+MAX_PROVIDERS_IN_MSG = 5
+MAX_SITES_IN_MSG = 6
 TREND_MAX_PROVIDERS = 3
 WATCHDOG_SEC = 900
 MAX_SNAPSHOT_HOURS = 72
@@ -802,6 +812,15 @@ def _plural(n, one: str, few: str, many: str) -> str:
     return many
 
 
+def _num(x) -> str:
+    """Число без лишних нулей: 25.6 → '25.6', 50.0 → '50', 47.0 → '47'."""
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return str(x)
+    return str(int(f)) if f == int(f) else str(round(f, 1))
+
+
 def _grafana_link(t_from: int, t_to: int, panel: int) -> str:
     return (f"{GRAFANA}/d/{DASH_UID}/provider-logs?"
             f"orgId=1&from={t_from * 1000}&to={t_to * 1000}&viewPanel={panel}")
@@ -813,8 +832,11 @@ def _link(label: str, url: str) -> str:
 
 
 def _dashboard_links(t_from: int, t_to: int) -> list[str]:
-    return [_link("График времени", _grafana_link(t_from, t_to, 25)),
-            _link("График ошибок", _grafana_link(t_from, t_to, 27))]
+    """Одна строка со ссылками (компактнее двух отдельных строк)."""
+    return [" · ".join([
+        _link("График времени", _grafana_link(t_from, t_to, 25)),
+        _link("График ошибок", _grafana_link(t_from, t_to, 27)),
+    ])]
 
 
 def _notify(text: str, title: str) -> None:
@@ -866,18 +888,19 @@ def _runs_phase2(cur_from: int, cur_to: int,
             for r in sorted(timeouts, key=lambda r: -float(r["DELTA"]))[:MAX_SITES_IN_MSG]:
                 if provider is not None:
                     site = (r.get("SITE") or "").strip() or r["DATABASE"]
-                    lines.append(f"    {site} ({r['DATABASE']}) "
-                                 f"×{float(r['DELTA']):.0f} к норме "
-                                 f"({float(r['CURRENT']):.0f}/ч)")
+                    lines.append(f"• **{site}** ({r['DATABASE']}) — "
+                                 f"×{float(r['DELTA']):.0f} к норме, "
+                                 f"{float(r['CURRENT']):.0f}/ч")
                 else:
-                    lines.append(f"    {r['DATABASE']} ×{float(r['DELTA']):.0f} к норме "
-                                 f"({float(r['CURRENT']):.0f}/ч)")
+                    lines.append(f"• **{r['DATABASE']}** — "
+                                 f"×{float(r['DELTA']):.0f} к норме, "
+                                 f"{float(r['CURRENT']):.0f}/ч")
             if timeouts:
                 top_to = float(max(timeouts, key=lambda r: float(r["DELTA"]))["DELTA"])
             else:
                 top_to = 0.0
     except Exception as e:
-        lines = [f"    (MySQL-скан не отработал: {str(e)[:100]})"]
+        lines = [f"• MySQL-скан не отработал: {str(e)[:100]}"]
         top_to = 0.0
     return lines, top_to
 
@@ -900,12 +923,12 @@ def _single_site_sections(names: list[str], cfg: dict,
             rows = []
             lines, _ = _runs_phase2(t_from, t_to, provider=p)
             if lines:
-                out.append(f"Влияние на поиск (таймауты {p} по сайтам):")
+                out.append(f"**Влияние на поиск** · {p}")
                 out.extend(lines)
             continue
         if not rows:
             continue
-        out.append(f"Влияние на поиск ({p} по сайтам):")
+        out.append(f"**Влияние на поиск** · {p}")
         out.extend(rows)
     return out
 
@@ -961,24 +984,28 @@ def _ch_provider_sites(cfg: dict, provider: str,
         if not (cur_rate >= 3 and err_delta >= 2.0) and avg_delta < 5.0:
             continue
         name = sites.get(pid, f"#{pid}")
-        if cur_rate >= 3 and err_delta >= 2.0:
+        if base_rate > 0:
             err_txt = (f"ошибок {_fmt_int(cur_rate)}/ч "
-                       f"(норма {_fmt_int(base_rate)}/ч)"
-                       if base_rate > 0 else f"ошибок {_fmt_int(cur_rate)}/ч (новое)")
+                       f"(норма {_fmt_int(base_rate)}/ч)")
         else:
-            err_txt = f"ошибок {_fmt_int(cur_rate)}/ч"
+            err_txt = f"ошибок {_fmt_int(cur_rate)}/ч (новое)"
         hits.append((err_delta if err_delta != float("inf") else 1e9,
                      avg_delta,
-                     f"    {name} — {err_txt}, среднее {c['avg']:.1f} с "
-                     f"(норма {float(b.get('avg', 0) or 0):.1f} с)"))
+                     f"• **{name}** — {err_txt}, среднее {_num(c['avg'])} с "
+                     f"(норма {_num(b.get('avg') or 0)} с)"))
     hits.sort(key=lambda h: (-h[0], -h[1]))
     return [h[2] for h in hits[:MAX_SITES_IN_MSG]]
 
 
 def _build_message(det: dict, cfg: dict, t_from: int, t_to: int,
-                   top_timeouts: float = 0.0, headline: str | None = None) -> str:
+                   top_timeouts: float = 0.0, headline: str | None = None,
+                   site_lines: list[str] | None = None) -> str:
+    """Текст глобального инцидента: заголовок → итог → секции → ссылки.
+
+    site_lines — строки таймаутов на БД (идут последней секцией перед ссылками).
+    """
     if headline is None:
-        headline = (f"\U000026a0\ufe0f Веб-проценка замедлилась · "
+        headline = (f"\U000026a0\ufe0f **Веб-проценка замедлилась** · "
                     f"{_format_window(t_from, t_to)}")
     lines = [headline]
     summary = []
@@ -986,49 +1013,46 @@ def _build_message(det: dict, cfg: dict, t_from: int, t_to: int,
         n = len(det["runtime"])
         worst = max(det["runtime"], key=lambda r: r["ratio"])
         summary.append(f"{n} {_plural(n, 'поставщик', 'поставщика', 'поставщиков')} "
-                       f"медленнее нормы до ×{worst['ratio']:.0f} "
-                       f"({worst['cur']} с вместо ~{worst['base']} с)")
+                       f"медленнее нормы до **×{_num(worst['ratio'])}** "
+                       f"({_num(worst['cur'])} с вместо {_num(worst['base'])} с)")
     if det["errors"]:
         n = len(det["errors"])
         worst_e = max(det["errors"], key=lambda e: e["pct"])
         summary.append(f"у {n} {_plural(n, 'поставщика', 'поставщиков', 'поставщиков')} "
-                       f"ошибки 500+ до {worst_e['pct']:.0f}% "
-                       f"(норма {worst_e['base_pct']:.0f}%)")
+                       f"ошибки 500+ до **{_num(worst_e['pct'])}%** "
+                       f"(норма {_num(worst_e['base_pct'])}%)")
     if det["volume"]:
         v = det["volume"]
-        summary.append(f"объём запросов упал до ×{v['ratio']} "
-                       f"({_fmt_int(v['cur'])} за час вместо {_fmt_int(v['base'])})")
+        summary.append(f"объём запросов упал до **×{_num(v['ratio'])}**")
     if top_timeouts > 0:
         summary.append(f"на БД до {top_timeouts:.0f} таймаутов/ч")
     if summary:
-        lines.append("")
-        lines.append("Итог")
-        for s in summary:
-            lines.append(f"  • {s}")
-    lines.append("")
+        lines += ["", "**Итог:** " + ", ".join(summary)]
+
     if det["runtime"]:
-        lines.append("Медленные поставщики (норма — сутки назад):")
+        lines += ["", "**Медленные поставщики** (норма — сутки назад)"]
         for r in det["runtime"][:MAX_PROVIDERS_IN_MSG]:
             sp = _sparkline(r.get("trend") or []) if r.get("trend") else ""
-            sp_txt = f", [10-мин: {sp}]" if sp else ""
-            lines.append(f"  • {r['provider']}: {r['cur']} с (норма {r['base']} с, "
-                         f"p95 {r['p95']} с, ×{r['ratio']}){sp_txt}")
-        lines.append("")
+            sp_txt = f" {sp}" if sp else ""
+            lines.append(f"• **{r['provider']}** — {_num(r['cur'])} с, "
+                         f"норма {_num(r['base'])} с, p95 {_num(r['p95'])} с, "
+                         f"**×{_num(r['ratio'])}**{sp_txt}")
     if det["errors"]:
-        lines.append("Ошибки от поставщиков (код 500+):")
+        lines += ["", "**Ошибки 500+**"]
         for e in det["errors"][:MAX_PROVIDERS_IN_MSG]:
             err_sp = _sparkline(e.get("trend") or []) if e.get("trend") else ""
-            err_sp_txt = f", [10-мин: {err_sp}]" if err_sp else ""
-            lines.append(f"  • {e['provider']}: {e['pct']}% ошибочных "
-                         f"(норма {e['base_pct']}%){err_sp_txt}")
-        lines.append("")
+            err_sp_txt = f" {err_sp}" if err_sp else ""
+            lines.append(f"• **{e['provider']}** — **{_num(e['pct'])}%** ошибочных, "
+                         f"норма {_num(e['base_pct'])}%{err_sp_txt}")
     if det["volume"]:
         v = det["volume"]
-        lines.append(f"Запросов проценки резко меньше: {_fmt_int(v['cur'])} за час "
-                     f"(норма {_fmt_int(v['base'])}, ×{v['ratio']}); среднее {v['avg']} с, "
-                     f"p99 {v['p99']} с, тяжёлых >10с: {_fmt_int(v['slow'])}")
-        lines.append("")
-    lines.extend(_dashboard_links(t_from, t_to))
+        lines += ["", "**Объём запросов**",
+                  f"{_fmt_int(v['cur'])}/ч против {_fmt_int(v['base'])} "
+                  f"(×{_num(v['ratio'])}); среднее {_num(v['avg'])} с, "
+                  f"p99 {_num(v['p99'])} с, дольше 10 с: {_fmt_int(v['slow'])}"]
+    if site_lines:
+        lines += ["", "**Таймауты на БД** (× к норме)", *site_lines]
+    lines += ["", *_dashboard_links(t_from, t_to)]
     return "\n".join(lines)
 
 
@@ -1039,17 +1063,17 @@ def _build_recovery_message(cur: dict, base: dict, cfg: dict,
     Период выводится как «с норм. проценкой» — читается как подтверждение,
     что возврат к норме произошёл и метрики в порядке.
     """
-    lines = [f"\U00002705 Веб-проценка восстановлена · {_format_window(t_from, t_to)}"]
+    lines = [f"\U00002705 **Веб-проценка восстановлена** · "
+             f"{_format_window(t_from, t_to)}"]
     rows = []
     cv, bv = cur["volume"], base["volume"]
     if cv and bv and bv.get("n"):
-        rows.append(f"запросы/ч\t{_fmt_int(cv['n'])} (эталон {_fmt_int(bv['n'])})")
-        rows.append(f"среднее\t{cv.get('avg_t') or 0:.1f} с (эталон {bv.get('avg_t') or 0:.1f} с)")
+        rows.append(f"{_fmt_int(cv['n'])} запросов/ч "
+                    f"(эталон {_fmt_int(bv['n'])})")
+        rows.append(f"среднее {_num(cv.get('avg_t'))} с "
+                    f"(эталон {_num(bv.get('avg_t'))} с)")
         if cv.get("p99"):
-            rows.append(
-                "время ответа (99%)\t"
-                f"{cv['p99']:.1f} с или быстрее; только 1% запросов — дольше"
-            )
+            rows.append(f"p99 {_num(cv['p99'])} с")
 
     # среднее по всем runtime-провайдерам (без лимита)
     rt = cur["runtime"]
@@ -1058,25 +1082,21 @@ def _build_recovery_message(cur: dict, base: dict, cfg: dict,
         base_rt = base["runtime"]
         base_avg = (sum(float(r["avg_r"]) for r in base_rt.values()) / len(base_rt)
                     if base_rt else 0.0)
-        rows.append(f"поставщиков\t{_fmt_int(len(rt))}")
-        rows.append(f"среднее по ним\t{avg_all:.1f} с (эталон {base_avg:.1f} с)")
+        n = len(rt)
+        rows.append(f"{_fmt_int(n)} {_plural(n, 'поставщик', 'поставщика', 'поставщиков')}"
+                    f", среднее по ним {_num(avg_all)} с "
+                    f"(эталон {_num(base_avg)} с)")
 
     err_cur = cur["errors"]
     if err_cur:
         tot_n = sum(int(r["n"]) for r in err_cur.values())
         tot_e = sum(int(r["e"]) for r in err_cur.values())
         if tot_n:
-            rows.append(f"ошибки 500+\t{100.0 * tot_e / tot_n:.1f}%")
+            rows.append(f"ошибки 500+ **{_num(100.0 * tot_e / tot_n)}%**")
 
     if rows:
-        lines.append("")
-        lines.append("Итог")
-        w = max(len(r.split("\t", 1)[0]) for r in rows)
-        for r in rows:
-            k, v = r.split("\t", 1)
-            lines.append(f"  • {k:<{w}} {v}")
-    lines.append("")
-    lines.extend(_dashboard_links(t_from, t_to))
+        lines += ["", "**Итог:** " + " · ".join(rows)]
+    lines += ["", *_dashboard_links(t_from, t_to)]
     return "\n".join(lines)
 
 
@@ -1098,50 +1118,50 @@ def _build_single_message(det: dict, cfg: dict, t_from: int, t_to: int,
             subject = "Отдельный поставщик деградировал"
         else:
             subject = "Поставщики деградировали"
-        headline = (f"\U000026a0\ufe0f {subject} · "
+        headline = (f"\U000026a0\ufe0f **{subject}** · "
                     f"{_format_window(t_from, t_to)}")
-    lines = [headline]
+    lines = [headline, ""]
     sup = det.get("suppressed") or {}
 
     for e in (sup.get("errors", {}).get("entries") or []):
         if e["provider"] not in providers:
             continue
-        lines.append(f"  • {e['provider']}: {e['pct']}% ошибочных "
-                     f"(норма {e['base_pct']}%)")
+        lines.append(f"• **{e['provider']}** — **{_num(e['pct'])}%** ошибочных, "
+                     f"норма {_num(e['base_pct'])}%")
     for r in (sup.get("runtime", {}).get("entries") or []):
         if r["provider"] not in providers:
             continue
-        lines.append(f"  • {r['provider']}: {r['cur']} с (норма {r['base']} с, "
-                     f"p95 {r['p95']} с, ×{r['ratio']})")
+        lines.append(f"• **{r['provider']}** — {_num(r['cur'])} с, "
+                     f"норма {_num(r['base'])} с, p95 {_num(r['p95'])} с, "
+                     f"**×{_num(r['ratio'])}**")
 
     lines.append("")
     if active_now is None:
-        lines.append(f"Не глобальная деградация: {len(providers)} из {_fmt_int(eligible)} "
-                     f"поставщиков на грани.")
+        lines.append(f"**Не глобальная деградация:** {len(providers)} из "
+                     f"{_fmt_int(eligible)} поставщиков на грани.")
     else:
-        lines.append(f"Не глобальная деградация: {len(providers)} из {_fmt_int(eligible)} "
-                     f"поставщиков под наблюдением. "
-                     f"Активных поставщиков в этом часе: {_fmt_int(active_now)}.")
+        lines.append(f"**Не глобальная деградация:** {len(providers)} из "
+                     f"{_fmt_int(eligible)} поставщиков под наблюдением, "
+                     f"активных в этом часе — {_fmt_int(active_now)}.")
     if site_sections is not None:
         lines.append("")
         if site_sections:
             lines.extend(site_sections)
         else:
             names = ", ".join(providers) if providers else "—"
-            lines.append(f"Влияние на поиск: следов {names} на сайтах не найдено.")
-    lines.append("")
-    lines.extend(_dashboard_links(t_from, t_to))
+            lines.append(f"**Влияние на поиск** · следов {names} на сайтах "
+                         f"не найдено.")
+    lines += ["", *_dashboard_links(t_from, t_to)]
     return "\n".join(lines)
 
 
 def _build_single_recovery_message(t_from: int, t_to: int,
                                    providers: list[str]) -> str:
-    names = ", ".join(providers) if providers else "—"
+    names = ", ".join(f"**{p}**" for p in providers) if providers else "—"
     return "\n".join([
-        f"\U00002705 Отдельный поставщик восстановлен · "
-        f"{_format_window(t_from, t_to)}",
+        f"\U00002705 **Поставщик восстановлен** · {_format_window(t_from, t_to)}",
         "",
-        f"  • вернулся к норме: {names}",
+        f"Вернулся к норме: {names}",
         "",
         *_dashboard_links(t_from, t_to),
     ])
@@ -1229,8 +1249,8 @@ def _handle_single(cur: dict, base: dict, det: dict, cfg: dict,
     headline = None
     if state.get("single_active"):
         hours = int(elapsed // 3600) if elapsed is not None else 0
-        headline = (f"\U000026a0\ufe0f Отдельный поставщик деградирует уже {hours} ч · "
-                    f"{_format_window(t_from, t_to)}")
+        headline = (f"\U000026a0\ufe0f **Отдельный поставщик деградирует уже {hours} ч** "
+                    f"· {_format_window(t_from, t_to)}")
     if quiet:
         # Дорогие site-секции (ClickHouse/MySQL) для несентого сообщения не
         # нужны: дайджест агрегирует журнал без них. Троттлинг-патч ниже тот же.
@@ -1303,10 +1323,8 @@ def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
         else:
             site_lines, top_to = [], 0.0
         _attach_trends(cfg, det, cur_from, cur_to)
-        lines = _build_message(det, cfg, cur_from, cur_to, top_to)
-        if site_lines:
-            lines += "\n\nТаймауты проценки на БД (× к норме, таймауты/ч):\n"
-            lines += "\n".join(site_lines)
+        lines = _build_message(det, cfg, cur_from, cur_to, top_to,
+                               site_lines=site_lines)
         _notify(lines, "pricing-alert: проценка замедлилась")
         patch = {"active": True, "active_since": now_s, "last_notify": now_s,
                  "alerted_hours": 0}
@@ -1332,8 +1350,8 @@ def _analyze(cur_from: int, cur_to: int, cfg: dict, state: dict,
         return 0
     if hours >= 1 and (datetime.now() - last).total_seconds() >= escalate_every * 3600:
         _attach_trends(cfg, det, cur_from, cur_to)
-        headline = (f"\U000026a0\ufe0f Веб-проценка замедлена уже {hours} ч "
-                    f"(с {_format_since(state['active_since'])})")
+        headline = (f"\U000026a0\ufe0f **Веб-проценка замедлена уже {hours} ч** "
+                    f"· с {_format_since(state['active_since'])}")
         body = _build_message(det, cfg, cur_from, cur_to,
                               top_timeouts=0.0, headline=headline)
         _notify(body, "pricing-alert: инцидент продолжается")
