@@ -1,5 +1,8 @@
 # Миграция monitoring + db-clean на Windows
 
+> Техническое описание функционала мониторинга и уведомлений (без секретов) —
+> в корневом [`README.md`](../README.md). Этот документ — про перенос на Windows.
+
 > Быстрый путь: чтобы opencode на Windows-машине развернул всё сам, скопируй
 > в его чат текст из **`DEPLOY-PROMPT.md`** (после предварительной ручной
 > копировки двух папок, см. шаг 0).
@@ -21,8 +24,8 @@
   |---|---|---|
   | `tradesoft-pricing-alert` | каждые 15 мин | `pricing_alert.py --collect-only` (только журнал; сразу шлётся лишь старт глобального инцидента) |
   | `tradesoft-pricing-digest-0900/1500/2100` | ежедневно 09:00/15:00/21:00 | `pricing_digest.py` (сводка 3×/сутки, 0 запросов ClickHouse) |
-  | `tradesoft-tg-support-reader` | ежечасно | `tg_support_alert.py` |
-  | `tradesoft-b24-support-reader` | ежечасно | `b24_support_alert.py` (скан B24 `chat598`, тот же движок разбора, отдельное состояние `logs\b24_support_*`) |
+  | `tradesoft-tg-support-reader` | каждые 10 мин | `tg_support_alert.py` |
+  | `tradesoft-b24-support-reader` | каждые 10 мин | `b24_support_alert.py` (скан B24 `chat598`, тот же движок разбора, отдельное состояние `logs\b24_support_*`) |
   | `tradesoft-db-clean` | ежедневно 21:00 | `db_clean.py --commit --notify` |
   | `tradesoft-db-clean-retry` | каждые 30 мин, пока стоит маркер | `Invoke-DbCleanRetry.ps1` → `db_clean.py --commit --notify` |
 
@@ -35,6 +38,9 @@
 
 - `monitoring/notify.py` — `secret_get()`: macOS Keychain / Windows Credential
   Manager / env `SEC_<UPPER_SNAKE>`. Канал `macos` включается только на darwin.
+  Нейтральная разметка текстов: `[[текст|url]]` — ссылка, `**текст**` — жирный;
+  B24 получает BBCode (`[url]`, `[b]`), Telegram — HTML (`<a>`, `<b>`),
+  баннер/Windows-тост/лог-фолбэк — чистый текст без маркеров.
 - `monitoring/pricing_alert.py` — Grafana-секреты через `secret_get()`, CSV-фоллбэк
   в `%TEMP%`, ALERTS_LOG через env. Пороги числа поставщиков
   (`min_runtime_providers`, `min_error_providers`) отсекают локальные сбои:
@@ -80,6 +86,11 @@
   - `max_messages_per_run` (5) и `cooldown_seconds` (300 на подпись серверов) —
     защита от серии однотипных уведомлений.
 - В одном уведомлении только серверы, реально названные в тексте сообщения.
+- Формат уведомления: `⚠️ **ts-support** · **серверы** · время`, ниже
+  `**автор:** текст`, блок проектов с выделенным ярлыком и строка
+  `**Сообщение:** <ссылка>`. Жирный рендерится как `[b]` в B24 и `<b>` в
+  Telegram, в баннере/тосте/логе маркеры снимаются. Двойная звёздочка в тексте
+  автора становится одинарной, чтобы не ломать пары маркеров.
 - Разбор сообщений (`msg_parse.py`, без LLM и без нечётких сравнений):
   - нормализация: регистр, `ё→е`, тире → `-`, пунктуация → пробелы;
     кириллические омоглифы используются только для поиска имён серверов
