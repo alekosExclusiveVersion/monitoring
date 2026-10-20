@@ -33,9 +33,12 @@ class BuildMessage(_Base):
         self.assertTrue(first.startswith("⚠️ **ts-support** · **p7ru1** · "))
         self.assertEqual(text.count("**") % 2, 0)
 
-    def test_author_and_text_bold(self):
+    def test_no_author_or_text_relay(self):
+        # Инцидент обычно приходит и в TG, и в B24: пересказ и автор не нужны.
         text = t.build_message(MSG, ["p7ru1"], False, {"scope": "active"})
-        self.assertIn("**ivan:** p7ru1 не отвечает", text)
+
+        self.assertNotIn("ivan", text)
+        self.assertNotIn("не отвечает", text)
 
     def test_projects_label_bold(self):
         text = t.build_message(MSG, ["p7ru1"], False, {"scope": "active"})
@@ -52,13 +55,6 @@ class BuildMessage(_Base):
         text = t.build_message(MSG, [], False, {"scope": "active"})
         self.assertIn("**ts-support** · **инцидент**", text)
 
-    def test_user_text_cannot_break_markup(self):
-        msg = dict(MSG, text="сервер **лежит**")
-        text = t.build_message(msg, ["p7ru1"], False, {"scope": "active"})
-
-        self.assertEqual(text.count("**") % 2, 0, "непарные маркеры жирного")
-        self.assertIn("сервер *лежит*", text)
-
     def test_projects_block_failure_is_bold_label(self):
         t.projects_block = lambda server, portal, extended, fallback: (
             f"**{fallback}** ({server}): список недоступен — портал недоступен")
@@ -68,18 +64,65 @@ class BuildMessage(_Base):
 
 class BuildResolved(_Base):
     def test_header_and_online(self):
-        text = t.build_resolved(MSG, ["p7ru1"], False, True,
-                                {"scope": "active"})
+        text = t.build_resolved(MSG, ["p7ru1"])
         first = text.splitlines()[0]
 
         self.assertTrue(first.startswith("✅ **ts-support** · **p7ru1** · "))
-        self.assertTrue(first.endswith("· онлайн"))
+        self.assertTrue(first.endswith("· сервер и проекты онлайн"))
         self.assertEqual(text.count("**") % 2, 0)
 
-    def test_projects_can_be_skipped(self):
-        text = t.build_resolved(MSG, ["p7ru1"], False, False,
-                                {"scope": "active"})
+    def test_author_text_is_the_basis(self):
+        text = t.build_resolved(MSG, ["p7ru1"])
+        self.assertIn("**ivan:** p7ru1 не отвечает", text)
+
+    def test_no_projects_block(self):
+        text = t.build_resolved(MSG, ["p7ru1"])
+        self.assertNotIn("Затронутые проекты", text)
         self.assertNotIn("Проекты", text)
+
+    def test_plural_servers(self):
+        text = t.build_resolved(MSG, ["p7ru1", "p7ru2"])
+        self.assertIn("серверы и проекты онлайн", text)
+
+    def test_user_text_cannot_break_markup(self):
+        msg = dict(MSG, text="сервер **лежит**")
+        text = t.build_resolved(msg, ["p7ru1"])
+
+        self.assertEqual(text.count("**") % 2, 0, "непарные маркеры жирного")
+        self.assertIn("сервер *лежит*", text)
+
+
+class BuildRelay(_Base):
+    """Безсерверный инцидент: текст сообщения без автора + ссылка на оригинал."""
+
+    def test_header_without_server(self):
+        text = t.build_relay(MSG)
+        first = text.splitlines()[0]
+
+        self.assertTrue(first.startswith("⚠️ **ts-support** · **инцидент** · "))
+        self.assertEqual(text.count("**") % 2, 0)
+        self.assertNotIn("Затронутые проекты", text)
+
+    def test_text_without_author(self):
+        text = t.build_relay(MSG)
+
+        self.assertIn("p7ru1 не отвечает", text)
+        self.assertNotIn("ivan", text)
+
+    def test_message_link(self):
+        msg = dict(MSG, chat={"username": "tsroom"})
+        text = t.build_relay(msg)
+
+        self.assertIn("**Сообщение:** https://t.me/tsroom/5", text)
+        self.assertEqual(
+            len([ln for ln in text.splitlines() if "t.me" in ln]), 1)
+
+    def test_user_text_cannot_break_markup(self):
+        msg = dict(MSG, text="сервер **лежит**")
+        text = t.build_relay(msg)
+
+        self.assertEqual(text.count("**") % 2, 0, "непарные маркеры жирного")
+        self.assertIn("сервер *лежит*", text)
 
 
 class BoldHeader(unittest.TestCase):
@@ -100,8 +143,8 @@ class ChunkedSend(unittest.TestCase):
     def test_send_uses_line_aware_chunks(self):
         sent = []
         orig_notify, orig_text = t.notify_all, t.MAX_TEXT
-        t.notify_all = lambda source, text: sent.append(text) or {
-            "b24": "ok", "telegram": "ok"}
+        t.notify_all = (lambda source, text, channels=None:
+                        sent.append(text) or {"b24": "ok", "telegram": "ok"})
         t.MAX_TEXT = 80
         t.log = lambda *a, **k: None
         self.addCleanup(setattr, t, "notify_all", orig_notify)

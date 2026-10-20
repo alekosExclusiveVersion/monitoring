@@ -32,6 +32,7 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
+from typing import Iterable
 
 B24_CHAT = os.environ.get("B24_CHAT", "chat123028")
 TG_HOST = os.environ.get("TG_HOST", "149.154.167.220")
@@ -244,6 +245,27 @@ def send_windows_toast(title: str, body: str) -> None:
             f"toast rc={res.returncode}: {(res.stderr or '').strip()[:120]}")
 
 
+def bypass_proxy(url: str) -> None:
+    """Исключить хост из системного прокси (no_proxy/NO_PROXY).
+
+    Внутренний портал доступен напрямую из корпсети (как Projects и System
+    Monitor), а через локальный прокси TLS-рукопожатие не проходит. urllib
+    смотрит no_proxy/NO_PROXY при каждом запросе, поэтому дописываем хост
+    в оба переменных. Секреты из URL (user:pass) в список не попадают.
+    """
+    from urllib.parse import urlsplit
+
+    host = urlsplit(url).netloc.split("@")[-1].split(":")[0]
+    if not host:
+        return
+    for var in ("no_proxy", "NO_PROXY"):
+        parts = [p.strip() for p in os.environ.get(var, "").split(",")
+                 if p.strip()]
+        if host not in parts:
+            parts.append(host)
+            os.environ[var] = ",".join(parts)
+
+
 def _b24_client():
     sys.path.insert(0, str(TS_B24))
     from b24_client import B24Client
@@ -252,6 +274,7 @@ def _b24_client():
         os.environ["B24_BASE_URL"] = secret_get("opencode.ts-b24.base-url")
     if not os.environ.get("B24_WEBHOOK_TOKEN"):
         os.environ["B24_WEBHOOK_TOKEN"] = secret_get("opencode.ts-b24.webhook-token")
+    bypass_proxy(os.environ.get("B24_BASE_URL", ""))
     return B24Client(env_file=None)
 
 
@@ -310,17 +333,23 @@ def _send_telegram_raw(text: str, token: str, chat_id: str,
         resp.read()
 
 
-def notify_all(title: str, text: str) -> dict[str, str]:
-    """Отправляет во все каналы; возвращает {канал: статус/ошибка}.
+def notify_all(title: str, text: str,
+               channels: Iterable[str] | None = None) -> dict[str, str]:
+    """Отправляет в каналы; возвращает {канал: статус/ошибка}.
 
-    macOS-баннер задействуется только на darwin; на Windows — B24 и Telegram.
+    channels — подмножество {"b24", "telegram"} (macOS-баннер добавляется
+    только на darwin). None — все каналы платформы. Сужение нужно, когда
+    часть каналов по этому серверу уже получила алерт (support_announce).
     """
     result = {}
-    channels = [("b24", lambda: send_b24(text)),
-                ("telegram", lambda: send_telegram(text))]
+    available = [("b24", lambda: send_b24(text)),
+                 ("telegram", lambda: send_telegram(text))]
     if sys.platform == "darwin":
-        channels.insert(0, ("macos", lambda: send_macos(title, text)))
-    for name, fn in channels:
+        available.insert(0, ("macos", lambda: send_macos(title, text)))
+    wanted = None if channels is None else set(channels)
+    for name, fn in available:
+        if wanted is not None and name not in wanted:
+            continue
         try:
             fn()
             result[name] = "ok"

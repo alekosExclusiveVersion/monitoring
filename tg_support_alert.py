@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""tg_support_alert.py — оповещения по сообщениям группы ts-support.
+"""tg_support_alert.py — оповещения по инцидентам группы ts-support.
 
 Один опрос getUpdates ботом-читателем: вид сообщения определяет msg_parse
-.classify() — инцидент, восстановление или «в shadow-лог». Уведомления уходят
-через notify.notify_all (B24 chat123028 + Telegram-комната 4385). Для каждого
-сервера, названного в сообщении или подобранного из цепочки инцидента,
-добавляется блок «Затронутые проекты» из портала Projects
-(prj_active_projects): в одном уведомлении только эти серверы.
+.classify() — инцидент, восстановление или «в shadow-лог». Алерты уходят в оба
+канала (notify.notify_all: B24 chat123028 + Telegram-тема «алерты»), но один
+инцидент на сервер объявляется один раз: tg- и b24-сканы делят память
+объявлений (support_announce), поэтому сообщение о том же сервере из второго
+чата не дублируется.
 
-Формат уведомления: «эмодзи **ts-support** · **серверы** · время», ниже
-**автор:** текст сообщения, затем блок проектов с выделенным ярлыком и
-строкой «**Сообщение:** <ссылка>». Разметка **…** нейтральная — notify.py
-рендерит её как [b]…[/b] в B24 и <b>…</b> в Telegram. Двойная звёздочка
-в тексте автора превращается в одинарную, чтобы не ломать пары маркеров.
-Длинные уведомления режутся notify.chunk_text() по строкам с переносом
-непарного ** в следующий чанк.
+Формат алерта об инциденте: «эмодзи **ts-support** · **серверы** · время»,
+ниже блоки «Затронутые проекты» (портал Projects, prj_active_projects) — по
+каждому серверу, названному в сообщении или подобранному из цепочки, — и
+строка «**Сообщение:** <ссылка>». Текст и автор сообщения не пересылаются:
+в чат уходит только то, чего нет в исходном сообщении, — список проектов.
+Разметка **…** нейтральная — notify.py рендерит её как [b]…[/b] в B24 и
+<b>…</b> в Telegram. В тексте автора (восстановление) двойная звёздочка
+превращается в одинарную, чтобы не ломать пары маркеров. Длинные уведомления
+режутся notify.chunk_text() по строкам с переносом непарного ** в следующий
+чанк.
 
 Сообщения не от «своих» авторов уведомлений не дают: подходит username из
 author_usernames либо пометка из author_marks (по умолчанию «Сис. админ») в
@@ -33,19 +36,32 @@ username, first_name, last_name автора или в начале текста
 (720 по умолчанию), при необходимости сервер уточняется названным доменом
 проекта (chain.match_by_project).
 
-Восстановление (resolved) транслируется как ✅ «онлайн»; resolved.include_projects
-= auto добавляет блок проектов, если сервер подобран из цепочки или в тексте
-есть слова про проекты/сайты. Отдельный cooldown resolved.cooldown_seconds.
+Повторный инцидент по серверу с открытым объявлением не рассылается: после
+восстановления объявление закрывается, и следующий инцидент уходит снова.
+Окно объявления — announce.window_minutes (720 по умолчанию), файл —
+announce.file (logs/support_announce.json, общий с b24-сканом).
+
+Восстановление (resolved) транслируется как ✅ «сервер и проекты онлайн» со
+строкой автора (основание) и ссылкой, без блока проектов. ✅ уходит, только
+если сервер был объявлен открытым (в общей памяти или в локальной цепочке),
+иначе — в лог. Отдельный cooldown resolved.cooldown_seconds.
 
 Всё, что не распознано, но пришло от доверенного автора, пишется в shadow-лог
 (logs/tg_support_unmatched.jsonl) — по нему словари дополняются фактическими
-формулировками; --shadow показывает последние записи. В --dry-run shadow-лог
-не пишется, такие сообщения только считаются и показываются в журнале.
+формулировками; --shadow показывает последние записи. Туда же уходит инцидент,
+у которого не назван и не подобран из цепочки ни один сервер: без сервера нет
+ни проектов, ни адресата, и обычный алерт получился бы «холостым». Вместо него
+сам текст сообщения (без автора) со ссылкой на оригинал пересылается в чаты из
+no_server.relay_channels (по умолчанию у tg-скана — только B24 chat123028);
+пустой список возвращает прежнее поведение «только shadow». В --dry-run
+shadow-лог не пишется, такие сообщения только считаются и показываются в
+журнале.
 
 Состояние:
   logs/tg_support_reader_state.json — offset getUpdates (tg_support_read);
   logs/tg_support_sent.json         — дедуп по message_id и cooldown;
   logs/tg_support_chain.json        — открытые инциденты по серверам;
+  logs/support_announce.json        — объявления серверов, общие с b24-сканом;
   logs/tg_support.lock              — защита от параллельного запуска;
   logs/tg_support_alert.log         — журнал запусков.
 
@@ -71,6 +87,7 @@ from pathlib import Path
 
 import msg_parse
 import prj_active_projects as prj
+import support_announce as ann
 from notify import CHUNK_LIMIT, chunk_text, notify_all, render_plain, secret_get
 from tg_support_read import (
     TOKEN_SERVICE,
@@ -89,6 +106,7 @@ FMT = "%Y-%m-%d %H:%M:%S"
 MAX_TEXT = CHUNK_LIMIT
 STALE_LOCK_SEC = 3600
 PLURAL_HINTS = ("серверы", "сервера", "проекты онлайн", "сайты работают")
+SOURCE = "ts-support"
 
 
 def load_config() -> dict:
@@ -397,47 +415,103 @@ def projects_block(server: str, portal: dict, extended: bool, fallback: str) -> 
 
 
 def _title(icon: str, servers: list[str], stamp: str, fallback: str,
-           tail: str = "") -> str:
+           tail: str = "", source: str | None = None) -> str:
     who = ", ".join(servers) if servers else fallback
-    return f"{icon} **ts-support** · **{who}** · {stamp}{tail}"
+    return f"{icon} **{source or SOURCE}** · **{who}** · {stamp}{tail}"
 
 
-def build_message(msg: dict, servers: list[str], extended: bool, portal: dict) -> str:
+def announce_path(cfg: dict) -> Path:
+    """Файл общей памяти объявлений (один для tg- и b24-сканов)."""
+    return BASE_DIR / (cfg.get("announce") or {}).get(
+        "file", "logs/support_announce.json")
+
+
+def announce_ttl(cfg: dict) -> int:
+    return int((cfg.get("announce") or {}).get("window_minutes", 720))
+
+
+def _stale(stamp: object, cutoff: datetime) -> bool:
+    """Метка времени старше отсечки (или не разбирается)."""
+    try:
+        return datetime.strptime(str(stamp), FMT) < cutoff
+    except (TypeError, ValueError):
+        return True
+
+
+def no_server_relay(cfg: dict) -> list[str]:
+    """Каналы для пересылки безсерверного инцидента (no_server.relay_channels).
+
+    Пусто — инцидент без сервера остаётся только в shadow-логе. Неизвестные
+    каналы отбрасываются с предупреждением: иначе notify.notify_all молча
+    ничего не отправит.
+    """
+    wanted = [str(ch) for ch in (cfg.get("no_server") or {}).get(
+        "relay_channels") or [] if ch]
+    known = [ch for ch in wanted if ch in ann.CHANNELS]
+    for ch in wanted:
+        if ch not in ann.CHANNELS:
+            log(f"неизвестный канал пересылки: {ch} (доступны: "
+                f"{', '.join(ann.CHANNELS)})")
+    return known
+
+
+def build_message(msg: dict, servers: list[str], extended: bool, portal: dict,
+                  source: str | None = None) -> str:
+    """Алерт об инциденте: серверы, затронутые проекты и ссылка на сообщение.
+
+    Текст и автор сообщения не пересылаются: один инцидент обычно приходит и
+    в Telegram, и в B24, поэтому в чат уходит только то, чего нет в исходном
+    сообщении, — список проектов на затронутых серверах.
+    """
     stamp = datetime.fromtimestamp(msg.get("date", 0)).strftime(FMT)
-    lines = [_title("⚠️", servers, stamp, "инцидент"), "",
-             f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
+    lines = [_title("⚠️", servers, stamp, "инцидент", source=source)]
     for server in servers:
-        lines.append("")
-        lines.append(projects_block(server, portal, extended, "Затронутые проекты"))
+        lines += ["", projects_block(server, portal, extended,
+                                     "Затронутые проекты")]
     link = message_link(msg)
     if link:
         lines += ["", f"**Сообщение:** {link}"]
     return "\n".join(lines)
 
 
-def build_resolved(msg: dict, servers: list[str], extended: bool,
-                   include_projects: bool, portal: dict) -> str:
+def build_resolved(msg: dict, servers: list[str],
+                   source: str | None = None) -> str:
+    """✅-алерт: факт восстановления сервера и проектов + сообщение автора."""
     stamp = datetime.fromtimestamp(msg.get("date", 0)).strftime(FMT)
-    lines = [_title("✅", servers, stamp, "восстановление", " · онлайн"), "",
-             f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
-    if include_projects:
-        for server in servers:
-            lines.append("")
-            lines.append(projects_block(server, portal, extended, "Проекты"))
+    tail = (" · сервер и проекты онлайн" if len(servers) <= 1
+            else " · серверы и проекты онлайн")
+    lines = [_title("✅", servers, stamp, "восстановление", tail, source=source),
+             "", f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
     link = message_link(msg)
     if link:
         lines += ["", f"**Сообщение:** {link}"]
     return "\n".join(lines)
 
 
-def send(text: str, dry_run: bool) -> None:
+def build_relay(msg: dict, source: str | None = None) -> str:
+    """Безсерверный инцидент: текст сообщения (без автора) и ссылка на оригинал.
+
+    Проектов нет — обычный алерт был бы «холостым». Поэтому пересылаем сам
+    текст: он несёт то, чего нет в списке проектов, и даёт ссылку на оригинал.
+    """
+    stamp = datetime.fromtimestamp(msg.get("date", 0)).strftime(FMT)
+    lines = [_title("⚠️", [], stamp, "инцидент", source=source),
+             "", _literal(msg.get("text", ""))]
+    link = message_link(msg)
+    if link:
+        lines += ["", f"**Сообщение:** {link}"]
+    return "\n".join(lines)
+
+
+def send(text: str, dry_run: bool, channels: list[str] | None = None) -> None:
+    """Отправка в каналы; channels — подмножество {'b24', 'telegram'}."""
     if dry_run:
         log("DRY-RUN:\n" + render_plain(text))
         return
     for index, chunk in enumerate(chunk_text(text, MAX_TEXT)):
         if index:
             chunk = f"(продолжение {index + 1})\n{chunk}"
-        for channel, status in notify_all("ts-support", chunk).items():
+        for channel, status in notify_all(SOURCE, chunk, channels).items():
             log(f"  {channel}: {status}")
 
 
@@ -457,19 +531,6 @@ def fetch_updates(token: str, offset: int, limit: int) -> tuple[list[dict], int]
     return updates, new_offset
 
 
-def want_projects(text: str, cfg: dict, inferred: bool) -> bool:
-    """include_projects: true / false / auto — блок проектов в сообщении о
-    восстановлении. В auto блок есть, если сервер подобран из цепочки или в
-    тексте прямо сказано про проекты/сайты («сервер и проекты онлайн»)."""
-    setting = (cfg.get("resolved") or {}).get("include_projects", "auto")
-    if isinstance(setting, bool):
-        return setting
-    if inferred:
-        return True
-    return bool(msg_parse.match_phrases(
-        text, ("проект", "проекты", "сайт", "сайты", "магазин", "магазины")))
-
-
 def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
             chain: dict, extended: bool, dry_run: bool, any_author: bool = False,
             max_age: int | None = None) -> tuple[int, dict, int]:
@@ -479,10 +540,11 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
     shadow = 0
     restored = 0
     suppressed = 0
+    relayed = 0
     # Отложенные рассылки инцидентов: если дальше в том же батче придёт
     # восстановление, инцидент подавляется (уже не актуален) и не уходит
-    # в другие чаты. Формат: (msg, servers, tag).
-    pending: list[tuple[dict, list[str], str]] = []
+    # в другие чаты. Формат: (msg, servers, tag, channels).
+    pending: list[tuple[dict, list[str], str, list[str] | None]] = []
     opened_this_batch: set[str] = set()
     portal = prj.load_config()
     limit = int(cfg.get("max_messages_per_run", 5))
@@ -492,8 +554,11 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
     resolved_cooldown = int(resolved_cfg.get("cooldown_seconds", 900))
     chain_cfg = cfg.get("chain") or {}
     chain_enabled = bool(chain_cfg.get("enabled", True))
+    chain_window = int(chain_cfg.get("window_minutes", 720))
     match_by_project = bool(chain_cfg.get("match_by_project", True))
     chain_to_incidents = bool(chain_cfg.get("apply_to_incidents", True))
+    ann_path = announce_path(cfg)
+    ann_ttl = announce_ttl(cfg)
     for update in updates:
         kind = next((k for k in update if k != "update_id"), "")
         if kind not in {"message", "edited_message"}:
@@ -551,14 +616,17 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
             verdict = {"kind": "shadow", "hits": verdict["hits"],
                        "servers": [], "reason": "restore_noserver"}
             kind_out = "shadow"
-            # Безадресное восстановление в том же батче гасит безадресные
-            # инциденты: оба, скорее всего, об одном и том же.
-            dropped = [p for p in pending if not p[1]]
-            for p in dropped:
-                pending.remove(p)
-                suppressed += 1
-                log("подавлено (resolved-in-batch) -: безадресное "
-                    "восстановление в том же батче")
+        relay_channels: list[str] = []
+        if kind_out == "incident" and not servers:
+            # Инцидент без сервера не даёт ни проектов, ни адресата, поэтому
+            # обычный алерт был бы «холостой». Пишем в shadow-лог, а сам текст
+            # сообщения (без автора) со ссылкой на оригинал пересылаем в
+            # настроенные каналы (no_server.relay_channels) — информация
+            # остаётся, но без блока проектов.
+            verdict = {"kind": "shadow", "hits": verdict["hits"],
+                       "servers": [], "reason": "incident_noserver"}
+            kind_out = "shadow"
+            relay_channels = no_server_relay(cfg)
         if kind_out == "shadow":
             if dry_run:
                 log(f"DRY-RUN shadow ({verdict['reason']}): {text[:120]}")
@@ -574,6 +642,15 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
                     "link": message_link(msg),
                 }, cfg)
             shadow += 1
+            if relay_channels:
+                log(f"пересылка без сервера в {', '.join(relay_channels)}: "
+                    f"{text[:120]}")
+                send(build_relay(msg), dry_run, relay_channels)
+                # Пересылка — это отправка: помечаем сообщение обработанным,
+                # чтобы повторный опрос его не продублировал.
+                state["messages"][msg_id] = datetime.now().strftime(FMT)
+                relayed += 1
+                sent += 1
             continue
         signature = ",".join(servers) or "-"
         prefix = "back:" if kind_out == "restore" else ""
@@ -591,10 +668,40 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
                 pass
         if kind_out == "restore":
             log(f"восстановление {signature} ({', '.join(verdict['hits'])}): {text[:120]}")
+            # Кто шлёт ✅: тот, кто закрыл открытое объявление в общей памяти.
+            # Объявление уже закрыто (сделал другой скан) — молчим. Объявления
+            # нет вовсе (память протухла или потерялась) — верим своей цепочке.
+            try:
+                ann_states = ann.states(servers, path=ann_path,
+                                        ttl_minutes=ann_ttl)
+            except (RuntimeError, OSError) as e:
+                log(f"память объявлений недоступна ({e}); считаю сервер открытым")
+                ann_states = {s: "open" for s in servers}
+            try:
+                announced = ann.close(servers, path=ann_path,
+                                      ttl_minutes=ann_ttl, dry_run=dry_run)
+            except (RuntimeError, OSError) as e:
+                # Не теряем ✅ из-за занятого lock-файла: считаем сервер
+                # открытым и рассылаем.
+                log(f"память объявлений недоступна ({e}); считаю сервер открытым")
+                announced = list(servers)
+                ann_states = {s: "open" for s in servers}
+            # Цепочка этого сканера: серверы, инцидент по которым скан
+            # объявлял сам (запись открыта — не помечена closed) и запись ещё
+            # не старше окна цепочки.
+            chain_cutoff = now - timedelta(minutes=chain_window)
+            chain_open = [s for s in servers
+                          if s in chain.get("servers", {})
+                          and not chain["servers"][s].get("closed")
+                          and not _stale(chain["servers"][s].get("since"),
+                                        chain_cutoff)]
             closed_now = [s for s in servers if s in chain.get("servers", {})]
             for server in servers:
                 if server in chain.get("servers", {}):
                     chain["servers"][server]["closed"] = now.strftime(FMT)
+            to_send = [s for s in servers
+                       if s in announced
+                       or (ann_states.get(s) == "absent" and s in chain_open)]
             dropped = [p for p in pending
                        if set(p[1]) and set(p[1]) <= set(closed_now)]
             for p in dropped:
@@ -602,20 +709,44 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
                 suppressed += 1
                 log(f"подавлено (resolved-in-batch) {','.join(p[1])}: "
                     f"инцидент уже закрыт в том же батче")
+            if servers and not to_send:
+                log(f"восстановление без открытого инцидента: {signature}")
+                state["messages"][msg_id] = now.strftime(FMT)
+                continue
             if closed_now and set(closed_now) <= opened_this_batch:
                 log("восстановление без рассылки "
                     "(инцидент из того же батча подавлен)")
             else:
-                send(build_resolved(msg, servers, extended,
-                                    want_projects(text, cfg, inferred), portal), dry_run)
+                send(build_resolved(msg, to_send or servers), dry_run)
                 restored += 1
                 sent += 1
         else:
             # Рассылку откладываем до конца батча: вдруг дальше в нём же
             # лежит восстановление. Cooldown резервируем сразу, как раньше.
             tag = " (сервер из цепочки)" if inferred else ""
+            # Один инцидент на сервер: если сервер уже объявлен (в т.ч.
+            # другим сканом — b24), повторно не рассылаем.
+            send_servers, channels = servers, None
+            if servers:
+                try:
+                    fresh, pending_channels = ann.reserve(
+                        servers, source=SOURCE, message_id=msg_id,
+                        ttl_minutes=ann_ttl, path=ann_path, dry_run=dry_run)
+                except (RuntimeError, OSError) as e:
+                    # Занятый lock не должен глушить алерт: рассылаем как есть.
+                    log(f"память объявлений недоступна ({e}); рассылаю без дедупа")
+                    fresh, pending_channels = servers, []
+                if not fresh:
+                    log(f"пропущено (уже объявлено): {signature} — {text[:60]}")
+                    state["messages"][msg_id] = now.strftime(FMT)
+                    continue
+                if len(fresh) < len(servers):
+                    log("уже объявлены, в алерт не попали: "
+                        + ", ".join(s for s in servers if s not in fresh))
+                send_servers = fresh
+                channels = pending_channels or None
             log(f"срабатывание {signature}{tag} (отложено): {text[:120]}")
-            pending.append((msg, servers, tag))
+            pending.append((msg, send_servers, tag, channels))
             opened_this_batch.update(servers)
             for server in servers:
                 entry = chain.setdefault("servers", {}).setdefault(server, {})
@@ -627,17 +758,20 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
         state["cooldown"][prefix + signature] = now.strftime(FMT)
         if sent + len(pending) >= limit:
             break
-    for msg_p, servers_p, tag_p in pending:
+    for msg_p, servers_p, tag_p, channels_p in pending:
         log(f"рассылка отложенного {','.join(servers_p) or '-'}{tag_p}")
-        send(build_message(msg_p, servers_p, extended, portal), dry_run)
+        send(build_message(msg_p, servers_p, extended, portal), dry_run,
+             channels_p)
         sent += 1
     if stale:
         log(f"пропущено: старше {age_limit} мин — {stale}")
     if shadow:
-        log(f"shadow-лог: {shadow} нераспознанных сообщений")
+        tail = f" (из них переслано без сервера: {relayed})" if relayed else ""
+        log(f"shadow-лог: {shadow} записей{tail}")
     if suppressed:
         log(f"подавлено resolved-in-batch: {suppressed}")
-    log(f"уведомлений: {sent} (из них о восстановлении: {restored})")
+    log(f"уведомлений: {sent} (из них о восстановлении: {restored}, "
+        f"пересылок без сервера: {relayed})")
     return sent, skipped, shadow
 
 

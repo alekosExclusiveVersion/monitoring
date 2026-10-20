@@ -212,8 +212,7 @@
       "недоступен",
       "даунтайм"
     ],
-    "cooldown_seconds": 900,
-    "include_projects": "auto"
+    "cooldown_seconds": 900
   },
   "planned": {
     "phrases": [
@@ -306,6 +305,13 @@
   "cooldown_seconds": 300,
   "dedupe_days": 7,
   "fetch_limit": 50,
+  "announce": {
+    "file": "logs/support_announce.json",
+    "window_minutes": 720
+  },
+  "no_server": {
+    "relay_channels": []
+  },
   "projects_portal": {
     "url": "http://www.projects.prj",
     "groups": [

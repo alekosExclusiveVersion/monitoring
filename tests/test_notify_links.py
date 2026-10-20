@@ -70,6 +70,36 @@ class LinkRender(unittest.TestCase):
         self.assertEqual(render_plain("**a\nb**"), "**a\nb**")
 
 
+class NotifyAllChannels(unittest.TestCase):
+    def _call(self, channels=None):
+        calls = []
+        with mock.patch.object(_notify_mod, "send_b24",
+                               lambda text: calls.append("b24")), \
+             mock.patch.object(_notify_mod, "send_telegram",
+                               lambda text: calls.append("telegram")), \
+             mock.patch.object(_notify_mod, "send_macos",
+                               lambda title, text: calls.append("macos")):
+            result = _notify_mod.notify_all("t", "x", channels)
+        return calls, result
+
+    def test_one_channel_only(self):
+        calls, result = self._call(["telegram"])
+        self.assertEqual(calls, ["telegram"])
+        self.assertEqual(result, {"telegram": "ok"})
+
+    def test_default_keeps_platform_channels(self):
+        calls, result = self._call()
+        expected = {"b24", "telegram"}
+        if sys.platform == "darwin":
+            expected.add("macos")
+        self.assertEqual(set(calls), expected)
+        self.assertEqual(set(result), expected)
+
+    def test_b24_only_leaves_telegram_untouched(self):
+        calls, _ = self._call(["b24"])
+        self.assertEqual(calls, ["b24"])
+
+
 class ChunkText(unittest.TestCase):
     def test_short_text_single_chunk(self):
         self.assertEqual(_notify_mod.chunk_text("abc"), ["abc"])

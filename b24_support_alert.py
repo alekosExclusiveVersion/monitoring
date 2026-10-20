@@ -4,7 +4,14 @@
 Опрашивает B24-чат (по умолчанию chat598) через REST `im.dialog.messages.get`
 и разбирает сообщения тем же движком, что и tg_support_alert: вид сообщения
 определяет msg_parse.classify() — инцидент, восстановление или «в shadow-лог».
-Уведомления уходят через notify.notify_all (B24 chat123028 + Telegram).
+Алерты уходят в оба канала (notify.notify_all: B24 chat123028 + Telegram-тема
+«алерты»), но один инцидент на сервер объявляется один раз: память объявлений
+(support_announce, logs/support_announce.json) общая с tg-сканом, поэтому
+дубль о том же сервере из Telegram не рассылается.
+
+Текст алерта об инциденте — только список затронутых проектов и ссылка на
+исходное сообщение (текст и автор не пересылаются). Восстановление — ✅
+«сервер и проекты онлайн» со строкой автора, без блока проектов.
 
 Доверенные авторы: author_ids (ID пользователей B24) либо пометка из
 author_marks в должности/имени (проверяется штатным marked_author из
@@ -17,6 +24,7 @@ tg_support_alert: должность кладётся в last_name, префик
   logs/b24_support_reader_state.json — last_id сообщений B24;
   logs/b24_support_sent.json         — дедуп по message_id и cooldown;
   logs/b24_support_chain.json        — открытые инциденты по серверам;
+  logs/support_announce.json         — объявления серверов, общие с tg-сканом;
   logs/b24_support.lock              — защита от параллельного запуска;
   logs/b24_support_alert.log         — журнал запусков.
 
@@ -39,7 +47,7 @@ from datetime import datetime
 from pathlib import Path
 
 import tg_support_alert as t
-from notify import secret_get
+from notify import bypass_proxy, secret_get
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "b24_support_config.json"
@@ -92,6 +100,8 @@ def b24_client():
     if not os.environ.get("B24_WEBHOOK_TOKEN"):
         os.environ["B24_WEBHOOK_TOKEN"] = secret_get(
             "opencode.ts-b24.webhook-token")
+    # Внутренний портал — напрямую из корпсети, минуя системный прокси.
+    bypass_proxy(os.environ.get("B24_BASE_URL", ""))
     return B24Client(env_file=None)
 
 
@@ -100,26 +110,23 @@ def _b24_link(msg: dict) -> str:
     return f"B24 chat598 · msg {msg_id}" if msg_id else ""
 
 
-def _relabel(text: str) -> str:
-    """ts-support → b24-support в заголовке (формат с ** и старый без)."""
-    if "**ts-support**" in text:
-        return text.replace("**ts-support**", f"**{SOURCE}**", 1)
-    return text.replace("ts-support ·", f"{SOURCE} ·", 1)
-
-
 def _wrap_builders() -> None:
     orig_message = t.build_message
     orig_resolved = t.build_resolved
+    orig_relay = t.build_relay
 
     def build_message(msg, servers, extended, portal):
-        return _relabel(orig_message(msg, servers, extended, portal))
+        return orig_message(msg, servers, extended, portal, source=SOURCE)
 
-    def build_resolved(msg, servers, extended, include_projects, portal):
-        return _relabel(orig_resolved(
-            msg, servers, extended, include_projects, portal))
+    def build_resolved(msg, servers):
+        return orig_resolved(msg, servers, source=SOURCE)
+
+    def build_relay(msg):
+        return orig_relay(msg, source=SOURCE)
 
     t.build_message = build_message
     t.build_resolved = build_resolved
+    t.build_relay = build_relay
     t.message_link = _b24_link
 
 

@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import b24_support_alert as b
 import msg_parse
+import notify
 import tg_support_alert as t
 
 
@@ -124,10 +125,12 @@ class BuildersWrap(unittest.TestCase):
     def setUp(self):
         self.orig_msg = t.build_message
         self.orig_res = t.build_resolved
+        self.orig_relay = t.build_relay
         self.orig_link = t.message_link
         b._wrap_builders()
         self.addCleanup(setattr, t, "build_message", self.orig_msg)
         self.addCleanup(setattr, t, "build_resolved", self.orig_res)
+        self.addCleanup(setattr, t, "build_relay", self.orig_relay)
         self.addCleanup(setattr, t, "message_link", self.orig_link)
 
     def test_source_label(self):
@@ -141,6 +144,57 @@ class BuildersWrap(unittest.TestCase):
         self.assertIn("**b24-support**", text)
         self.assertNotIn("ts-support", text)
         self.assertIn("B24 chat598 · msg 5", text)
+
+    def test_resolved_source_label_and_author(self):
+        msg = {"message_id": 5, "date": 0, "chat": {"id": 598},
+               "from": {"username": "u"}, "text": "p7ru1 восстановлен"}
+        text = t.build_resolved(msg, ["p7ru1"])
+        self.assertIn("**b24-support**", text)
+        self.assertNotIn("ts-support", text)
+        self.assertIn("**u:** p7ru1 восстановлен", text)
+        self.assertIn("сервер и проекты онлайн", text)
+        self.assertIn("B24 chat598 · msg 5", text)
+
+    def test_relay_source_label(self):
+        # Пересылка безсерверного инцидента существует и у b24-скана, но
+        # включается только через no_server.relay_channels в его конфиге.
+        msg = {"message_id": 5, "date": 0, "chat": {"id": 598},
+               "from": {"username": "u"}, "text": "проводим работы"}
+        text = t.build_relay(msg)
+        self.assertIn("**b24-support**", text)
+        self.assertNotIn("ts-support", text)
+        self.assertIn("**инцидент**", text)
+        self.assertIn("проводим работы", text)
+
+
+class ProxyBypass(unittest.TestCase):
+    def test_portal_host_added_to_no_proxy(self):
+        # Внутренний портал ходим напрямую: через локальный прокси TLS
+        # не проходит.
+        import os
+
+        saved = {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in saved])
+        os.environ["no_proxy"] = "localhost"
+        os.environ.pop("NO_PROXY", None)
+
+        notify.bypass_proxy("https://b24.tradesoft.ru/rest/176/")
+
+        for var in ("no_proxy", "NO_PROXY"):
+            self.assertIn("b24.tradesoft.ru", os.environ[var])
+
+    def test_host_with_port_and_credentials(self):
+        import os
+
+        saved = {k: os.environ.get(k) for k in ("no_proxy", "NO_PROXY")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in saved])
+        os.environ.pop("no_proxy", None)
+        os.environ.pop("NO_PROXY", None)
+
+        notify.bypass_proxy("https://user:pass@b24.tradesoft.ru:443/rest/")
+
+        self.assertIn("b24.tradesoft.ru", os.environ["no_proxy"])
+        self.assertNotIn("pass", os.environ["no_proxy"])
 
 
 if __name__ == "__main__":

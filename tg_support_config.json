@@ -198,8 +198,7 @@
       "не вернул",
       "недоступен"
     ],
-    "cooldown_seconds": 900,
-    "include_projects": "auto"
+    "cooldown_seconds": 900
   },
   "planned": {
     "phrases": [
@@ -287,6 +286,15 @@
   "max_messages_per_run": 5,
   "cooldown_seconds": 300,
   "dedupe_days": 7,
+  "announce": {
+    "file": "logs/support_announce.json",
+    "window_minutes": 720
+  },
+  "no_server": {
+    "relay_channels": [
+      "b24"
+    ]
+  },
   "projects_portal": {
     "url": "http://www.projects.prj",
     "groups": [
