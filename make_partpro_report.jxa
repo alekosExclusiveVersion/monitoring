@@ -1,0 +1,295 @@
+#!/usr/bin/osascript -l JavaScript
+
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+
+var OUT = "/Users/aleksei/Work/scripts/monitoring/partpro-pricing-degradation-2026-09-30.pdf";
+
+var PAGE_W = 595.28;
+var PAGE_H = 841.89;
+var MARGIN_X = 56;
+var CONTENT_W = PAGE_W - MARGIN_X * 2;
+
+function col(r, g, b) {
+	return $.NSColor.colorWithCalibratedRed_green_blue_alpha_(r, g, b, 1.0);
+}
+
+var INK = col(0.11, 0.13, 0.16);
+var MUTED = col(0.40, 0.44, 0.49);
+var ACCENT = col(0.10, 0.29, 0.55);
+var ALERT = col(0.70, 0.22, 0.15);
+var RULE = col(0.84, 0.87, 0.90);
+var HEADBG = col(0.90, 0.93, 0.97);
+var ZEBRA = col(0.975, 0.982, 0.990);
+var CALLOUT = col(0.925, 0.945, 0.975);
+var ALERTBG = col(0.985, 0.945, 0.935);
+
+function paraStyle(o) {
+	var ps = $.NSMutableParagraphStyle.alloc.init();
+	ps.setAlignment_(o.align === undefined ? 0 : o.align);
+	ps.setLineSpacing_(o.line === undefined ? 0 : o.line);
+	ps.setParagraphSpacing_(o.after === undefined ? 0 : o.after);
+	ps.setParagraphSpacingBefore_(o.before === undefined ? 0 : o.before);
+	ps.setHeadIndent_(o.head === undefined ? 0 : o.head);
+	ps.setTailIndent_(o.tail === undefined ? 0 : o.tail);
+	ps.setFirstLineHeadIndent_(o.first === undefined ? (o.head || 0) : o.first);
+	ps.setTabStops_($(o.tabs || []));
+	return ps;
+}
+
+function A(text, o) {
+	o = o || {};
+	var attrs = {};
+	attrs[$.NSFontAttributeName] = $.NSFont.fontWithName_size_(o.font || "Arial", o.size || 9.5);
+	attrs[$.NSForegroundColorAttributeName] = o.color || INK;
+	attrs[$.NSParagraphStyleAttributeName] = paraStyle(o);
+	return $.NSMutableAttributedString.alloc.initWithString_attributes_(text, attrs);
+}
+
+function buffer() {
+	return $.NSMutableAttributedString.alloc.init();
+}
+
+function add(dst, chunk) {
+	dst.appendAttributedString_(chunk);
+	return dst;
+}
+
+function T(v, o) {
+	o = o || {};
+	return { text: v, align: o.align, bold: o.bold, color: o.color, size: o.size };
+}
+
+function makeTable(rows, o) {
+	o = o || {};
+	var t = $.NSTextTable.alloc.initWithNumberOfRowsColumns_(rows.length, rows[0].length);
+	try {
+		t.setDrawsBackground_(true);
+		t.setBackgroundColor_($(o.headBg || HEADBG));
+		t.setUsesAlternatingRowBackgroundColors_(true);
+		t.setAlternatingRowBackgroundColor_($(o.zebra || ZEBRA));
+		t.setBorderStrokeColor_($(o.border || RULE));
+		t.setHorizonalSeparatorStrokeColor_($(o.border || RULE));
+		t.setVerticalSeparatorStrokeColor_($(o.border || RULE));
+	} catch (e) {
+	}
+	for (var r = 0; r < rows.length; r++) {
+		for (var c = 0; c < rows[r].length; c++) {
+			var cd = rows[r][c] || { text: "" };
+			var head = r === 0;
+			var block = A(cd.text, {
+				font: head ? "Arial-Bold" : (cd.bold ? "Arial-Bold" : "Arial"),
+				size: cd.size || (head ? 8.6 : 9.3),
+				color: head ? ACCENT : (cd.color || INK),
+				align: cd.align === undefined ? 0 : cd.align,
+				after: head ? 3 : 3,
+				head: cd.headPad === undefined ? 5 : cd.headPad,
+				tail: cd.headPad === undefined ? 5 : cd.headPad
+			});
+			var cell = $.NSTextTableCell.alloc.initWithTextBlock_(block);
+			cell.setVerticalAlignment_(0);
+			t.addCell_(cell);
+		}
+	}
+	return t;
+}
+
+function box(text, bg, o) {
+	o = o || {};
+	var t = $.NSTextTable.alloc.initWithNumberOfRowsColumns_(1, 1);
+	try {
+		t.setDrawsBackground_(true);
+		t.setBackgroundColor_($(bg));
+		t.setUsesAlternatingRowBackgroundColors_(false);
+		t.setBorderStrokeColor_($(o.border || RULE));
+	} catch (e) {
+	}
+	var block = add(
+		add(
+			add(
+				buffer(),
+				A(text, {
+					font: o.bold ? "Arial-Bold" : "Arial",
+					size: o.size || 9.6,
+					color: o.color || INK,
+					line: o.line === undefined ? 3 : o.line,
+					head: 12,
+					tail: 12,
+					first: 0,
+					after: 2
+				})
+			),
+			A("", { size: 1 })
+		),
+		buffer()
+	);
+	var cell = $.NSTextTableCell.alloc.initWithTextBlock_(block);
+	cell.setVerticalAlignment_(0);
+	t.addCell_(cell);
+	return t;
+}
+
+function heading(dst, text) {
+	return add(dst, A(text, { font: "Arial-Bold", size: 12.5, color: ACCENT, before: 13, after: 4, line: 2 }));
+}
+
+function subheading(dst, text, color) {
+	return add(dst, A(text, { font: "Arial-Bold", size: 9.8, color: color || INK, before: 7, after: 2 }));
+}
+
+function para(dst, text) {
+	return add(dst, A(text, { size: 9.6, line: 3.4, after: 6, align: 3 }));
+}
+
+function bullet(dst, text, color) {
+	return add(dst, A("•   " + text, { size: 9.5, line: 3.2, after: 3, head: 16, first: 0, color: color || INK }));
+}
+
+function note(dst, text) {
+	return add(dst, A(text, { size: 8.6, color: MUTED, line: 2.8, before: 3, after: 2 }));
+}
+
+function spacer(dst, h) {
+	return add(dst, A("", { size: h || 6 }));
+}
+
+function build() {
+	var s = $.NSMutableAttributedString.alloc.init();
+
+	add(s, A("Техническая поддержка Tradesoft", { size: 8.6, color: MUTED, after: 1 }));
+	add(s, A("Медленный веб-поиск на partpro.ru", { font: "Arial-Bold", size: 19, color: INK, after: 2, line: 4 }));
+	add(s, A("Результаты проверки · 30 сентября 2026 · проект www.partpro.ru (база ar_partpro)", {
+		size: 9.4, color: MUTED, after: 4
+	}));
+	add(s, A("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━", {
+		size: 8, color: ACCENT, after: 8
+	}));
+
+	add(s, box(
+		"Вывод: причина на стороне поставщиков данных, а не на вашем сайте.\n" +
+		"Настройки веб-поставщиков на вашем сервере не менялись с 10 апреля 2026 года и находятся " +
+		"в допустимых пределах. Медленные ответы идут от двух конкретных поставщиков — претензия им " +
+		"передана, мы контролируем восстановление.",
+		CALLOUT, { size: 9.7, line: 3.6 }
+	));
+	spacer(s, 10);
+
+	heading(s, "1. Что было проверено");
+	para(s, "Проверили настройки веб-поставщиков на вашем сервере, журналы проценки и поиска, а также " +
+		"фактические ответы поставщиков на уровне сервиса. Отдельно сверили состояние вашей площадки " +
+		"с общей картиной по платформе, чтобы отделить локальную проблему от внешней.");
+
+	heading(s, "2. Настройки веб-поставщиков на вашем сервере");
+	var settings = [
+		[T("Параметр", { size: 8.6 }), T("Значение", { align: 1, size: 8.6 }), T("Последнее изменение", { align: 1, size: 8.6 })],
+		[T("Время получения результатов (webPriceTimeLimit)"), T("20 с", { align: 1 }), T("10.04.2026", { align: 1 })],
+		[T("Время приёма списка поставщиков (webPriceFirstTimeLimit)"), T("15 с", { align: 1 }), T("10.04.2026", { align: 1 })],
+		[T("Таймаут установления соединения (connectTimeOut)"), T("3 с", { align: 1 }), T("10.04.2026", { align: 1 })],
+		[T("Параллельный поиск (csUseParallelSearch)"), T("включён", { align: 1 }), T("не менялся", { align: 1 })]
+	];
+	add(s, makeTable(settings, {}));
+	note(s, "Кэш поиска за это время не сбрасывался, значения никто не редактировал. Лимиты находятся " +
+		"в пределах, рекомендованных для веб-проценки.");
+
+	heading(s, "3. Как это видно на вашем сервере");
+	para(s, "Ниже — количество поисковых сессий и случаев превышения времени ожидания по данным журналов " +
+		"вашей базы за последнюю неделю.");
+	var days = [
+		[T("Дата", { size: 8.6 }), T("Поисков", { align: 1, size: 8.6 }), T("Превышений ожидания", { align: 1, size: 8.6 }), T("Доля", { align: 1, size: 8.6 })],
+		[T("24.09"), T("128", { align: 1 }), T("10", { align: 1 }), T("7,8 %", { align: 1 })],
+		[T("25.09"), T("216", { align: 1 }), T("11", { align: 1 }), T("5,1 %", { align: 1 })],
+		[T("26.09"), T("169", { align: 1 }), T("2", { align: 1 }), T("1,2 %", { align: 1 })],
+		[T("27.09"), T("169", { align: 1 }), T("0", { align: 1 }), T("0 %", { align: 1, color: col(0.20, 0.50, 0.30) })],
+		[T("28.09"), T("272", { align: 1 }), T("18", { align: 1, color: ALERT }), T("6,6 %", { align: 1, color: ALERT })],
+		[T("29.09"), T("205", { align: 1 }), T("19", { align: 1, color: ALERT }), T("9,3 %", { align: 1, color: ALERT })],
+		[T("30.09 (на 10:00)"), T("131", { align: 1 }), T("15", { align: 1, color: ALERT }), T("11,5 %", { align: 1, color: ALERT })]
+	];
+	add(s, makeTable(days, {}));
+	note(s, "Среднее время веб-проценки за неделю — от 2,4 до 6,7 с. 28 сентября дополнительно " +
+		"зафиксировано 257 срабатываний внутреннего таймаута соединения с сервисом. Остальные ваши " +
+		"поставщики работают без изменений.");
+
+	heading(s, "4. Причина: два поставщика");
+	subheading(s, "Forum-Auto (api.forum-auto.ru)");
+	bullet(s, "среднее время ответа выросло с 0,07 с (28.09) до 6,58 с (30.09) — в 90 раз;");
+	bullet(s, "их сервер принимает соединение за 3–10 мс, затем не отвечает 31 секунду и возвращает HTTP 504;");
+	bullet(s, "дополнительно на 40–70 % запросов приходит их SOAP-ошибка faultcode 27 — ответ приходит быстро " +
+		"(0,03–0,06 с), но цена по такому запросу не возвращается.");
+	subheading(s, "v-avto (v_avto_ru)");
+	bullet(s, "ответы замедлились в 3–9 раз начиная с 27.09, при этом ошибок HTTP нет — поставщик просто " +
+		"дольше думает.");
+	spacer(s, 4);
+	add(s, box(
+		"Все перечисленные отказы приходят со стороны поставщиков. Со стороны Tradesoft и вашего сайта " +
+		"сбоев в рассматриваемый период не зафиксировано: остальные поставщики отвечают штатно, " +
+		"а медленные ответы приходят строго от двух перечисленных.",
+		ALERTBG, { size: 9.6, line: 3.4, border: col(0.90, 0.78, 0.74) }
+	));
+	spacer(s, 10);
+
+	heading(s, "5. Масштаб");
+	para(s, "За последние три дня на вашем сайте превышение времени ожидания затронуло 5,2 % проценок " +
+		"(21 случай Forum-Auto и 15 случаев v-avto). Аналогичная картина наблюдается на 59 проектах " +
+		"платформы — это подтверждает внешний характер проблемы, а не особенность вашей конфигурации.");
+
+	heading(s, "6. Что мы делаем и что рекомендуем");
+	bullet(s, "Передали поставщикам претензию с приведёнными цифрами и сроками. Основания: HTTP 504 после " +
+		"31 секунды ожидания с 29.09 и SOAP-ошибки на 40–70 % запросов.");
+	bullet(s, "Менять лимиты ожидания на вашем сайте не рекомендуем. Это увеличит время ожидания для " +
+		"покупателя, но не вернёт данные — поставщик их не отдаёт.");
+	bullet(s, "При необходимости можем временно отключить Forum-Auto на вашем сайте, чтобы поиск не ждал. " +
+		"Покрытие позиций при этом снизится. Скажите, если делать.");
+	bullet(s, "Позиции по этим двум поставщикам появятся автоматически после восстановления; отдельных " +
+		"действий от вас не требуется.");
+
+	heading(s, "Контакты");
+	para(s, "Техническая поддержка Tradesoft — по вашему обычному каналу обращений, либо ответом на это " +
+		"сообщение. К контролю восстановления подключены автоматически.");
+	return s;
+}
+
+function main() {
+	var fm = $.NSFileManager.defaultManager;
+	if (fm.fileExistsAtPath_(OUT)) {
+		fm.removeItemAtPath_error_(OUT, null);
+	}
+	var s = build();
+	var view = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, CONTENT_W, PAGE_H));
+	view.setHorizontallyResizable_(false);
+	view.setVerticallyResizable_(true);
+	view.setEditable_(false);
+	view.setSelectable_(false);
+	view.setDrawsBackground_(true);
+	view.setBackgroundColor_($.NSColor.whiteColor);
+	view.textContainer.setContainerSize($.NSMakeSize(CONTENT_W, 1.0e7));
+	view.textContainer.setWidthTracksTextView_(true);
+	view.textContainer.setHeightTracksTextView_(false);
+	view.textStorage.setAttributedString_(s);
+
+	var lm = view.layoutManager;
+	lm.ensureLayoutForTextContainer_(view.textContainer);
+	var used = lm.usedRectForTextContainer_(view.textContainer);
+	view.setFrameSize($.NSMakeSize(CONTENT_W, Math.ceil(used.size.height) + 4));
+
+	var pi = $.NSPrintInfo.sharedPrintInfo;
+	pi.setPaperSize_($.NSMakeSize(PAGE_W, PAGE_H));
+	pi.setTopMargin_(50);
+	pi.setBottomMargin_(50);
+	pi.setLeftMargin_(MARGIN_X);
+	pi.setRightMargin_(MARGIN_X);
+	pi.setHorizontalPagination_($.NSFitPagination);
+	pi.setVerticalPagination_($.NSAutomaticPagination);
+	pi.setHorizontallyCentered_(false);
+	pi.setVerticallyCentered_(false);
+	pi.setJobDisposition_(1);
+	pi.setDictionaryValue_forKey_($.NSURL.fileURLWithPath_(OUT), "NSPrintJobSavingURL");
+
+	var op = $.NSPrintOperation.printOperationWithView_printInfo_(view, pi);
+	op.setShowsPrintPanel_(false);
+	op.setShowsProgressPanel_(false);
+	op.setJobTitle_("partpro pricing degradation");
+	var ok = op.runOperation();
+
+	var exists = fm.fileExistsAtPath_(OUT);
+	return "printOperation=" + ok + " exists=" + exists + " height=" + Math.ceil(used.size.height);
+}
