@@ -787,6 +787,26 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
     return sent, skipped, shadow
 
 
+def fix_old_alerts(state: dict, dry_run: bool) -> int:
+    ids_map = state.get("alert_ids") or {}
+    fixed = 0
+    for msg_id, info in ids_map.items():
+        if not isinstance(info, dict):
+            continue
+        text = info.get("text")
+        ids = info.get("ids") or []
+        if not text or not ids:
+            continue
+        if dry_run:
+            log("DRY-RUN fix %s: %s" % (msg_id, text[:80]))
+            fixed += 1
+            continue
+        res = edit_all({"telegram": ids[0] if ids else None}, text)
+        log("fix %s: %s" % (msg_id, res))
+        fixed += 1
+    return fixed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Оповещения по группе ts-support.")
     ap.add_argument("--dry-run", action="store_true", help="не отправлять, только показать")
@@ -800,6 +820,7 @@ def main() -> int:
     ap.add_argument("--shadow", nargs="?", const=20, type=int, default=None,
                     metavar="N", help="показать последние N записей shadow-лога")
     ap.add_argument("--limit", type=int, default=100, help="апдейтов за опрос")
+    ap.add_argument("--fix-old", action="store_true", help="edit old alerts by saved ids")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -819,6 +840,10 @@ def main() -> int:
         updates, new_offset = fetch_updates(token, offset, args.limit)
         state = load_sent()
         prune_sent(state, int(cfg.get("dedupe_days", 7)))
+        if args.fix_old:
+            n = fix_old_alerts(state, args.dry_run)
+            log("fix-old: %d" % n)
+            return 0
         chain = load_chain(cfg)
         sent, skipped, shadow = process(updates, chat_id, cfg, state, chain, extended,
                                         args.dry_run, args.any_author, args.max_age)
