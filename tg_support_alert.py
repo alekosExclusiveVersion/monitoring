@@ -773,7 +773,7 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
         ids = send(build_message(msg_p, servers_p, extended, portal), dry_run,
                    channels_p)
         if ids and not dry_run:
-            state.setdefault("alert_ids", {})[str(msg_p.get("message_id"))] = ids
+            state.setdefault("alert_ids", {})[str(msg_p.get("message_id"))] = {"ids": ids, "text": build_message(msg_p, servers_p, extended, portal)}
         sent += 1
     if stale:
         log(f"пропущено: старше {age_limit} мин — {stale}")
