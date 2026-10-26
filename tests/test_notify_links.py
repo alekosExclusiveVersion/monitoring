@@ -85,7 +85,7 @@ class NotifyAllChannels(unittest.TestCase):
     def test_one_channel_only(self):
         calls, result = self._call(["telegram"])
         self.assertEqual(calls, ["telegram"])
-        self.assertEqual(result, {"telegram": "ok"})
+        self.assertEqual(result, {"telegram": None})
 
     def test_default_keeps_platform_channels(self):
         calls, result = self._call()

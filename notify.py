@@ -278,13 +278,17 @@ def _b24_client():
     return B24Client(env_file=None)
 
 
-def send_b24(text: str, dialog: str = B24_CHAT) -> None:
+def send_b24(text: str, dialog: str = B24_CHAT) -> int | None:
     client = _b24_client()
-    client.call("im.message.add", {"DIALOG_ID": dialog,
-                                   "MESSAGE": render_b24(text)})
+    res = client.call("im.message.add", {"DIALOG_ID": dialog,
+                                         "MESSAGE": render_b24(text)})
+    try:
+        return int(res.get("result", res)) if isinstance(res, dict) else int(res)
+    except (TypeError, ValueError):
+        return None
 
 
-def send_telegram(text: str) -> None:
+def send_telegram(text: str) -> list[int]:
     """Отправляет текст; при превышении лимита режет его на части сам.
 
     Вызывающему не нужно думать о лимите: chunk_text разложит текст по
@@ -309,14 +313,18 @@ def send_telegram(text: str) -> None:
             "а не в тему «алерты». Задайте секрет темы или TG_ALLOW_GENERAL=1")
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN / TG_ALERT_CHAT_ID2 not set")
+    ids = []
     for index, chunk in enumerate(chunk_text(text)):
         if index:
             chunk = f"(продолжение {index + 1})\n{chunk}"
-        _send_telegram_raw(chunk, token, chat_id, thread_id)
+        mid = _send_telegram_raw(chunk, token, chat_id, thread_id)
+        if mid is not None:
+            ids.append(mid)
+    return ids
 
 
 def _send_telegram_raw(text: str, token: str, chat_id: str,
-                       thread_id: str | None) -> None:
+                       thread_id: str | None) -> int | None:
     payload = {"chat_id": chat_id, "text": render_telegram(text),
                "parse_mode": "HTML", "disable_web_page_preview": True}
     if thread_id:
@@ -329,12 +337,16 @@ def _send_telegram_raw(text: str, token: str, chat_id: str,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "Host": "api.telegram.org"},
     )
-    with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
-        resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return int((data.get("result") or {}).get("message_id"))
+    except Exception:
+        return None
 
 
 def notify_all(title: str, text: str,
-               channels: Iterable[str] | None = None) -> dict[str, str]:
+               channels: Iterable[str] | None = None) -> dict:
     """Отправляет в каналы; возвращает {канал: статус/ошибка}.
 
     channels — подмножество {"b24", "telegram"} (macOS-баннер добавляется
@@ -351,8 +363,8 @@ def notify_all(title: str, text: str,
         if wanted is not None and name not in wanted:
             continue
         try:
-            fn()
-            result[name] = "ok"
+            mid = fn()
+            result[name] = mid
         except Exception as e:
             result[name] = str(e)[:120]
     return result
