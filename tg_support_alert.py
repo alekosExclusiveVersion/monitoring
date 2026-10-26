@@ -468,9 +468,7 @@ def build_message(msg: dict, servers: list[str], extended: bool, portal: dict,
     for server in servers:
         lines += ["", projects_block(server, portal, extended,
                                      "Затронутые проекты")]
-    link = message_link(msg)
-    if link:
-        lines += ["", f"**Сообщение:** {link}"]
+    lines += ["", f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
     return "\n".join(lines)
 
 

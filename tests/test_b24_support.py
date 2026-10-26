@@ -143,7 +143,6 @@ class BuildersWrap(unittest.TestCase):
                                {"scope": "active"})
         self.assertIn("**b24-support**", text)
         self.assertNotIn("ts-support", text)
-        self.assertIn("B24 chat598 · msg 5", text)
 
     def test_resolved_source_label_and_author(self):
         msg = {"message_id": 5, "date": 0, "chat": {"id": 598},
@@ -153,7 +152,6 @@ class BuildersWrap(unittest.TestCase):
         self.assertNotIn("ts-support", text)
         self.assertIn("**u:** p7ru1 восстановлен", text)
         self.assertIn("сервер и проекты онлайн", text)
-        self.assertIn("B24 chat598 · msg 5", text)
 
     def test_relay_source_label(self):
         # Пересылка безсерверного инцидента существует и у b24-скана, но

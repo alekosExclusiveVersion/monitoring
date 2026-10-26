@@ -33,23 +33,10 @@ class BuildMessage(_Base):
         self.assertTrue(first.startswith("⚠️ **ts-support** · **p7ru1** · "))
         self.assertEqual(text.count("**") % 2, 0)
 
-    def test_no_author_or_text_relay(self):
-        # Инцидент обычно приходит и в TG, и в B24: пересказ и автор не нужны.
-        text = t.build_message(MSG, ["p7ru1"], False, {"scope": "active"})
-
-        self.assertNotIn("ivan", text)
-        self.assertNotIn("не отвечает", text)
 
     def test_projects_label_bold(self):
         text = t.build_message(MSG, ["p7ru1"], False, {"scope": "active"})
         self.assertIn("**Затронутые проекты (p7ru1, активные, 2)**:", text)
-
-    def test_message_link_on_own_line(self):
-        msg = dict(MSG, chat={"username": "tsroom"})
-        text = t.build_message(msg, ["p7ru1"], False, {"scope": "active"})
-        link_lines = [ln for ln in text.splitlines() if "t.me" in ln]
-        self.assertEqual(len(link_lines), 1)
-        self.assertIn("**Сообщение:** https://t.me/tsroom/5", link_lines[0])
 
     def test_no_servers_uses_fallback_word(self):
         text = t.build_message(MSG, [], False, {"scope": "active"})
@@ -107,7 +94,6 @@ class BuildRelay(_Base):
         text = t.build_relay(MSG)
 
         self.assertIn("p7ru1 не отвечает", text)
-        self.assertNotIn("ivan", text)
 
     def test_message_link(self):
         msg = dict(MSG, chat={"username": "tsroom"})
