@@ -158,6 +158,8 @@ def load_sent() -> dict:
         data["messages"] = {}
     if not isinstance(data.get("cooldown"), dict):
         data["cooldown"] = {}
+    if not isinstance(data.get("alert_ids"), dict):
+        data["alert_ids"] = {}
     return data
 
 
@@ -468,7 +470,10 @@ def build_message(msg: dict, servers: list[str], extended: bool, portal: dict,
     for server in servers:
         lines += ["", projects_block(server, portal, extended,
                                      "Затронутые проекты")]
-    lines += ["", f"**{author_name(msg)}:** {_literal(msg.get('text', ''))}"]
+    lines += ["", _literal(msg.get('text', ''))]
+    link = message_link(msg)
+    if link:
+        lines += ["", f"**\u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a:** {link}"]
     return "\n".join(lines)
 
 
@@ -501,16 +506,23 @@ def build_relay(msg: dict, source: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def send(text: str, dry_run: bool, channels: list[str] | None = None) -> None:
-    """Отправка в каналы; channels — подмножество {'b24', 'telegram'}."""
+def send(text: str, dry_run: bool, channels: list[str] | None = None) -> list[int]:
+    """Отправка в каналы; возвращает список message_id."""
+    ids: list[int] = []
     if dry_run:
         log("DRY-RUN:\n" + render_plain(text))
-        return
+        return ids
     for index, chunk in enumerate(chunk_text(text, MAX_TEXT)):
         if index:
             chunk = f"(продолжение {index + 1})\n{chunk}"
-        for channel, status in notify_all(SOURCE, chunk, channels).items():
-            log(f"  {channel}: {status}")
+        res = notify_all(SOURCE, chunk, channels)
+        for channel, mid in res.items():
+            log(f"  {channel}: {mid}")
+            if isinstance(mid, int):
+                ids.append(mid)
+            elif isinstance(mid, list):
+                ids.extend(mid)
+    return ids
 
 
 def fetch_updates(token: str, offset: int, limit: int) -> tuple[list[dict], int]:
@@ -758,8 +770,10 @@ def process(updates: list[dict], chat_id: int, cfg: dict, state: dict,
             break
     for msg_p, servers_p, tag_p, channels_p in pending:
         log(f"рассылка отложенного {','.join(servers_p) or '-'}{tag_p}")
-        send(build_message(msg_p, servers_p, extended, portal), dry_run,
-             channels_p)
+        ids = send(build_message(msg_p, servers_p, extended, portal), dry_run,
+                   channels_p)
+        if ids and not dry_run:
+            state.setdefault("alert_ids", {})[str(msg_p.get("message_id"))] = ids
         sent += 1
     if stale:
         log(f"пропущено: старше {age_limit} мин — {stale}")
