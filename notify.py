@@ -358,6 +358,56 @@ def notify_all(title: str, text: str,
     return result
 
 
+def edit_telegram(message_id: int, text: str) -> bool:
+    """Редактирует отправленное сообщение в Telegram. Возвращает True при успехе."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN") or secret_get("opencode.tg-alert-token")
+    chat_id = (
+        os.environ.get("TG_ALERT_CHAT_ID2")
+        or os.environ.get("TG_ALERT_CHAT_ID")
+        or secret_get("opencode.tg-alert-chat2")
+    )
+    if not token or not chat_id or not message_id:
+        return False
+    payload = {"chat_id": chat_id, "message_id": int(message_id),
+               "text": render_telegram(text), "parse_mode": "HTML",
+               "disable_web_page_preview": True}
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        req = urllib.request.Request(
+            f"https://{TG_HOST}/bot{token}/editMessageText",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Host": "api.telegram.org"})
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def edit_b24(message_id: int, text: str, dialog: str = B24_CHAT) -> bool:
+    """Редактирует отправленное сообщение в B24. Возвращает True при успехе."""
+    if not message_id:
+        return False
+    try:
+        client = _b24_client()
+        client.call("im.message.update", {"MESSAGE_ID": int(message_id),
+                                          "MESSAGE": render_b24(text)})
+        return True
+    except Exception:
+        return False
+
+
+def edit_all(message_ids: dict, text: str) -> dict:
+    """Редактирует сообщение во всех каналах. message_ids: {channel: id}."""
+    result = {}
+    if "telegram" in message_ids and message_ids["telegram"]:
+        result["telegram"] = "ok" if edit_telegram(message_ids["telegram"], text) else "fail"
+    if "b24" in message_ids and message_ids["b24"]:
+        result["b24"] = "ok" if edit_b24(message_ids["b24"], text) else "fail"
+    return result
+
+
 if __name__ == "__main__":
     text = sys.argv[1] if len(sys.argv) > 1 else "тест уведомления"
     title = sys.argv[2] if len(sys.argv) > 2 else "monitoring"
