@@ -107,7 +107,9 @@ def b24_client():
 
 def _b24_link(msg: dict) -> str:
     msg_id = msg.get("message_id")
-    return f"B24 chat598 · msg {msg_id}" if msg_id else ""
+    if not msg_id:
+        return ""
+    return f"[B24 chat598 · msg {msg_id}](https://b24.tradesoft.ru/online/?IM_DIALOG=chat598)"
 
 
 def _wrap_builders() -> None:
