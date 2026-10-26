@@ -3,13 +3,20 @@
 
 Источник: read-only POST http://www.projects.prj/schedule.html с Basic-аутентификацией
 и фильтрами filter=active, cst_string=%, srv_srg_id[]=1|14 (поддержка/лицензия
-Parts.Resource). Архивность проверяется отдельно через /admin/projects.html.
+Parts.Resource). Архивность проверяется отдельно через /admin/projects.html и
+только по проектам запрошенного сервера (иначе это сотни лишних запросов).
+HTTP: общий дедлайн на операцию, таймаут не больше 15 с, один повтор с jitter,
+5xx/429/сетевые сбои — повтор, 4xx — сразу ошибка; gzip, без прокси,
+Authorization не уходит на чужой хост при редиректе.
 
 Секреты (notify.secret_get):
   opencode.projects.prj-login-user — логин портала;
   opencode.projects.prj-login      — пароль портала.
 
 Кэш: logs/prj_projects_cache.json, TTL — projects_portal.cache_ttl_hours.
+Кэши читаются один раз за процесс (ключ — путь+mtime), пишутся атомарно под
+файловым локом. Флаги архива (TTL archive_cache_ttl_hours) старше 30 дней и
+проекты вне текущего реестра вычищаются.
 Системный прокси игнорируется (портал доступен только напрямую).
 
 Режимы:
@@ -28,15 +35,23 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import gzip
 import html as html_mod
 import json
+import os
+import random
 import re
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator
 
 from notify import secret_get
 
@@ -59,12 +74,21 @@ DEFAULT_PORTAL: dict = {
     "max_projects_per_server": 30,
     "cache_ttl_hours": 6,
     "admin_cache_ttl_hours": 24,
+    "archive_cache_ttl_hours": 24,
     "admin_page_size": 50000,
     "check_archive": True,
-    "timeout": 30,
-    "retries": 2,
+    "timeout": 15,
+    "retries": 1,
     "exclude_archive_unknown": False,
 }
+
+# Больше 15 с на попытку портал не ждём: блок проектов не должен задерживать алерт.
+MAX_TIMEOUT = 15.0
+# Флаги архива старше этого срока выбрасываются из кэша.
+ARCHIVE_FLAG_TTL_DAYS = 30
+# Ожидание файлового лока кэша (секунды): дольше — считаем, что писать не нужно.
+CACHE_LOCK_TIMEOUT = 5.0
+ACCEPT_ENCODING = "gzip"
 
 HEADER_RE = re.compile(r"\[(\d+)\]\s*<strong>([^<]+)</strong>")
 SERVER_RE = re.compile(r"www,\s*db:\s*([A-Za-z0-9._-]+)", re.I)
@@ -127,25 +151,94 @@ def _decode(data: bytes, charset: str | None) -> str:
     return data.decode("utf-8", "replace")
 
 
-def _request(req: urllib.request.Request, portal: dict) -> str:
-    timeout = int(portal["timeout"])
-    retries = int(portal["retries"])
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _host(url: str) -> str:
+    return (urllib.parse.urlsplit(url).hostname or "").lower()
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Редирект не должен уносить Basic-авторизацию и Cookie на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _host(urllib.parse.urljoin(req.full_url, newurl)) != _host(req.full_url):
+            for name in list(new.headers):
+                if name.lower() in ("authorization", "cookie"):
+                    del new.headers[name]
+        return new
+
+
+def _timeout(portal: dict) -> float:
+    raw = portal.get("timeout", DEFAULT_PORTAL["timeout"])
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = float(DEFAULT_PORTAL["timeout"])
+    return min(max(value, 1.0), MAX_TIMEOUT)
+
+
+def _retries(portal: dict) -> int:
+    raw = portal.get("retries", DEFAULT_PORTAL["retries"])
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = int(DEFAULT_PORTAL["retries"])
+    return max(0, value)
+
+
+def request_deadline(portal: dict) -> float:
+    """Дедлайн операции в монотонном времени: все попытки укладываются в него."""
+    return time.monotonic() + _timeout(portal) * (_retries(portal) + 1)
+
+
+def _retry_pause(attempt: int) -> None:
+    """Пауза с jitter: процессы алертов не должны бить портал синхронно."""
+    time.sleep(min(2.0, 0.4 * (2 ** attempt)) * random.uniform(0.5, 1.0))
+
+
+def _response_text(resp) -> str:
+    data = resp.read()
+    encoding = (resp.headers.get("Content-Encoding") or "").lower()
+    if "gzip" in encoding or data[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(data)
+        except (OSError, EOFError, zlib.error) as e:
+            raise RuntimeError(
+                f"портал Projects: не удалось распаковать gzip-ответ ({e})"
+            ) from e
+    return _decode(data, resp.headers.get_content_charset())
+
+
+def _request(req: urllib.request.Request, portal: dict,
+             deadline: float | None = None) -> str:
+    """Запрос с общим дедлайном; повторяем только 5xx, 429 и сетевые сбои."""
+    timeout = _timeout(portal)
+    retries = _retries(portal)
+    deadline = request_deadline(portal) if deadline is None else deadline
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _SafeRedirectHandler()
+    )
     last: Exception | None = None
     for attempt in range(retries + 1):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError("портал Projects недоступен: timeout/deadline")
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                return _decode(resp.read(), resp.headers.get_content_charset())
+            with opener.open(req, timeout=min(timeout, left)) as resp:
+                return _response_text(resp)
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise RuntimeError(
                     f"портал Projects: HTTP {e.code} — проверьте учётные данные"
                 ) from e
+            if e.code < 500 and e.code != 429:
+                raise RuntimeError(f"портал Projects: HTTP {e.code}") from e
             last = e
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last = e
         if attempt < retries:
-            continue
+            _retry_pause(attempt)
+    if time.monotonic() >= deadline:
+        raise RuntimeError("портал Projects недоступен: timeout/deadline")
     raise RuntimeError(f"портал Projects недоступен: {last}")
 
 
@@ -154,7 +247,90 @@ def _headers() -> dict:
         "Authorization": auth_header(),
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "Accept": "text/html,application/xhtml+xml",
+        "Accept-Encoding": ACCEPT_ENCODING,
     }
+
+
+_CACHE_MEMORY: dict[tuple[str, float], dict] = {}
+
+
+def _read_json_cache(path: Path) -> dict | None:
+    """Кэш читается один раз: повторные вызовы идут из памяти (path + mtime)."""
+    try:
+        key = (str(path), path.stat().st_mtime)
+    except OSError:
+        return None
+    if key in _CACHE_MEMORY:
+        return _CACHE_MEMORY[key]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for stale in [k for k in _CACHE_MEMORY if k[0] == key[0] and k != key]:
+        del _CACHE_MEMORY[stale]
+    _CACHE_MEMORY[key] = data
+    return data
+
+
+def _atomic_write(path: Path, payload: dict) -> None:
+    """Запись кэша через временный файл и os.replace: читатель не увидит половину."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+@contextlib.contextmanager
+def _cache_lock(path: Path, timeout: float = CACHE_LOCK_TIMEOUT) -> Iterator[bool]:
+    """Межпроцессный лок рядом с кэшем; False — лок не взят, писать не нужно."""
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+b")
+    except OSError:
+        yield True
+        return
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        yield locked
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                handle.seek(0)
+                if os.name == "nt":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 def fetch_page(groups: list[int], portal: dict) -> str:
@@ -258,26 +434,85 @@ def parse_projects(page: str, portal: dict) -> list[dict]:
 
 
 def _archive_cache() -> dict:
-    try:
-        data = json.loads(ARCHIVE_CACHE_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("flags"), dict):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
+    data = _read_json_cache(ARCHIVE_CACHE_FILE)
+    if isinstance(data, dict) and isinstance(data.get("flags"), dict):
+        return data
     return {"flags": {}}
 
 
 def _save_archive_cache(data: dict) -> None:
-    ARCHIVE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ARCHIVE_CACHE_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _atomic_write(ARCHIVE_CACHE_FILE, data)
 
 
-def check_archived(prj_id: int, portal: dict, refresh: bool = False) -> bool | None:
-    ttl = float(portal.get("archive_cache_ttl_hours", portal["admin_cache_ttl_hours"]))
-    cache = _archive_cache()
-    cached = cache["flags"].get(str(prj_id))
+def _flag_stale(entry: dict, days: int = ARCHIVE_FLAG_TTL_DAYS) -> bool:
+    try:
+        updated = datetime.strptime(entry["updated"], FMT)
+    except (KeyError, ValueError, TypeError):
+        return True
+    return (datetime.now() - updated).total_seconds() >= days * 86400
+
+
+def prune_archive_cache(known_ids: set[int]) -> None:
+    """Выбросить флаги архива старше 30 дней и проектов вне текущего реестра."""
+    if not known_ids:
+        return
+    with _cache_lock(ARCHIVE_CACHE_FILE) as locked:
+        if not locked:
+            return
+        data = _archive_cache()
+        kept: dict[str, dict] = {}
+        for key, value in data["flags"].items():
+            try:
+                prj_id = int(key)
+            except (TypeError, ValueError):
+                continue
+            if prj_id in known_ids and not _flag_stale(value):
+                kept[key] = value
+        if kept == data["flags"]:
+            return
+        data["flags"] = kept
+        _save_archive_cache(data)
+
+
+def _admin_project_ids() -> set[int]:
+    data = _read_json_cache(ADMIN_CACHE_FILE) or {}
+    rows = data.get("projects")
+    if not isinstance(rows, list):
+        return set()
+    ids: set[int] = set()
+    for row in rows:
+        try:
+            ids.add(int(row["id"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return ids
+
+
+def _store_archive_flag(prj_id: int, flag: bool) -> None:
+    with _cache_lock(ARCHIVE_CACHE_FILE) as locked:
+        if not locked:
+            return
+        cache = _archive_cache()
+        cache["flags"][str(prj_id)] = {
+            "archived": flag, "updated": datetime.now().strftime(FMT),
+        }
+        _save_archive_cache(cache)
+
+
+def _archived_or_none(prj_id: int, portal: dict, refresh: bool,
+                      deadline: float) -> bool | None:
+    """Архивность одного проекта: сбой проверки не роняет весь блок."""
+    try:
+        return check_archived(prj_id, portal, refresh=refresh, deadline=deadline)
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
+def check_archived(prj_id: int, portal: dict, refresh: bool = False,
+                   deadline: float | None = None) -> bool | None:
+    ttl = float(portal.get("archive_cache_ttl_hours", portal.get(
+        "admin_cache_ttl_hours", DEFAULT_PORTAL["admin_cache_ttl_hours"])))
+    cached = _archive_cache()["flags"].get(str(prj_id))
     if not refresh and isinstance(cached, dict) and ttl > 0:
         try:
             updated = datetime.strptime(cached["updated"], FMT)
@@ -291,27 +526,44 @@ def check_archived(prj_id: int, portal: dict, refresh: bool = False) -> bool | N
         f"?subj=EditTable_Form1&fn=edit&prj_name={prj_id}&_prid=1",
         headers=_headers(),
     )
-    page = _request(req, portal)
+    page = _request(req, portal, deadline=deadline)
     found = ARCHIVE_RE.search(page)
     if not found:
         return None
     flag = not bool(ARCHIVE_ZERO_RE.search(found.group(1)))
-    cache["flags"][str(prj_id)] = {
-        "archived": flag, "updated": datetime.now().strftime(FMT),
-    }
-    _save_archive_cache(cache)
+    _store_archive_flag(prj_id, flag)
     return flag
 
 
-def fetch_projects(groups: list[int], portal: dict, refresh: bool = False) -> list[dict]:
-    projects = parse_projects(fetch_page(groups, portal), portal)
-    if portal.get("check_archive", True):
-        for prj in projects:
-            prj["archived"] = check_archived(prj["id"], portal, refresh=refresh)
-    else:
-        for prj in projects:
+def fetch_projects(groups: list[int], portal: dict, refresh: bool = False,
+                   check_archive: bool = False) -> list[dict]:
+    """Список проектов портала; архивность — только по явному запросу."""
+    page = fetch_page(groups, portal)
+    projects = parse_projects(page, portal)
+    _check_parse(page, projects, groups)
+    deadline = request_deadline(portal)
+    for prj in projects:
+        if check_archive and portal.get("check_archive", True):
+            prj["archived"] = _archived_or_none(prj["id"], portal, refresh, deadline)
+        else:
             prj["archived"] = None
     return projects
+
+
+def _check_parse(page: str, projects: list[dict], groups: list[int]) -> None:
+    """Санити-чек: пустая/поломанная страница не должна затирать кэш."""
+    if not page.strip():
+        raise RuntimeError("портал Projects вернул пустую страницу")
+    if not projects:
+        raise RuntimeError(
+            "портал Projects: в ответе нет проектов — вероятно, изменилась вёрстка"
+        )
+    previous = _cached_projects(groups)
+    if previous and len(projects) * 2 < len(previous):
+        raise RuntimeError(
+            f"портал Projects: резкое падение числа проектов "
+            f"({len(projects)} против {len(previous)} в кэше)"
+        )
 
 
 def resolve_groups(portal: dict, extended: bool) -> list[int]:
@@ -321,12 +573,28 @@ def resolve_groups(portal: dict, extended: bool) -> list[int]:
     return groups
 
 
-def _read_cache(groups: list[int], ttl_hours: float) -> list[dict] | None:
+def _cached_payload() -> dict:
+    return _read_json_cache(CACHE_FILE) or {}
+
+
+def _cached_projects(groups: list[int]) -> list[dict]:
+    data = _cached_payload()
     try:
-        data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        cached_groups = [int(g) for g in data["groups"]]
+    except (KeyError, TypeError, ValueError):
+        return []
+    if sorted(cached_groups) != sorted(groups):
+        return []
+    projects = data.get("projects")
+    return projects if isinstance(projects, list) else []
+
+
+def _read_cache(groups: list[int], ttl_hours: float) -> list[dict] | None:
+    data = _cached_payload()
+    try:
         updated = datetime.strptime(data["updated"], FMT)
         cached_groups = [int(g) for g in data["groups"]]
-    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+    except (KeyError, ValueError, TypeError):
         return None
     if sorted(cached_groups) != sorted(groups):
         return None
@@ -337,15 +605,20 @@ def _read_cache(groups: list[int], ttl_hours: float) -> list[dict] | None:
 
 
 def _write_cache(projects: list[dict], groups: list[int]) -> None:
-    CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "updated": datetime.now().strftime(FMT),
         "groups": groups,
         "projects": projects,
     }
-    CACHE_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    with _cache_lock(CACHE_FILE) as locked:
+        if not locked:
+            return
+        _atomic_write(CACHE_FILE, payload)
+
+
+def _without_archive(projects: list[dict]) -> list[dict]:
+    """Архивность в общем списке не нужна: её добирают по конкретному серверу."""
+    return [{**prj, "archived": None} for prj in projects]
 
 
 def get_projects(portal: dict, extended: bool = False, refresh: bool = False) -> list[dict]:
@@ -353,10 +626,11 @@ def get_projects(portal: dict, extended: bool = False, refresh: bool = False) ->
     if not refresh:
         cached = _read_cache(groups, float(portal["cache_ttl_hours"]))
         if cached is not None:
-            return cached
+            return _without_archive(cached)
     projects = fetch_projects(groups, portal, refresh=refresh)
     _write_cache(projects, groups)
-    return projects
+    prune_archive_cache({prj["id"] for prj in projects} | _admin_project_ids())
+    return _without_archive(projects)
 
 
 def server_stem(value: str) -> str:
@@ -381,9 +655,7 @@ def fetch_admin_table(portal: dict) -> dict:
         projects[int(found.group(1))] = {
             "id": int(found.group(1)),
             "name": cells[2],
-            "complexity": cells[3],
             "host": cells[4],
-            "product": cells[5] if len(cells) > 5 else "",
         }
     payload = {
         "updated": datetime.now().strftime(FMT),
@@ -391,22 +663,21 @@ def fetch_admin_table(portal: dict) -> dict:
         "truncated": len(projects) >= int(portal["admin_page_size"]),
         "projects": list(projects.values()),
     }
-    ADMIN_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ADMIN_CACHE_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    with _cache_lock(ADMIN_CACHE_FILE) as locked:
+        if locked:
+            _atomic_write(ADMIN_CACHE_FILE, payload)
     return payload
 
 
 def admin_table(portal: dict, refresh: bool = False) -> dict:
-    if not refresh:
+    data = _read_json_cache(ADMIN_CACHE_FILE)
+    if not refresh and isinstance(data, dict):
         try:
-            data = json.loads(ADMIN_CACHE_FILE.read_text(encoding="utf-8"))
             updated = datetime.strptime(data["updated"], FMT)
             ttl = float(portal["admin_cache_ttl_hours"])
             if ttl <= 0 or (datetime.now() - updated).total_seconds() <= ttl * 3600:
                 return data
-        except (OSError, KeyError, ValueError, json.JSONDecodeError):
+        except (KeyError, ValueError, TypeError):
             pass
     return fetch_admin_table(portal)
 
@@ -425,15 +696,27 @@ def active_projects(
 ) -> list[dict]:
     portal = portal or load_config()
     stem = server_stem(server)
+    projects = [
+        prj for prj in get_projects(portal, extended=resolve_extended(portal, extended),
+                                    refresh=refresh)
+        if prj.get("server") and server_stem(prj["server"]) == stem
+    ]
+    # Архивность проверяем только по проектам запрошенного сервера: полный
+    # список портала — это сотни запросов к /admin/projects.html.
+    if portal.get("check_archive", True):
+        deadline = request_deadline(portal)
+        for prj in projects:
+            prj["archived"] = _archived_or_none(prj["id"], portal, refresh, deadline)
+    else:
+        for prj in projects:
+            prj["archived"] = None
     result: list[dict] = []
-    for prj in get_projects(portal, extended=resolve_extended(portal, extended),
-                           refresh=refresh):
+    for prj in projects:
         if prj.get("archived") is True:
             continue
         if prj.get("archived") is None and portal.get("exclude_archive_unknown"):
             continue
-        if prj.get("server") and server_stem(prj["server"]) == stem:
-            result.append(prj)
+        result.append(prj)
     return sorted(result, key=lambda p: p["id"])
 
 
@@ -448,14 +731,15 @@ def hosted_projects(
     active = {p["id"]: p for p in active_projects(server, portal, extended, refresh)}
     table = admin_table(portal, refresh=refresh)
     result = [dict(p) for p in active.values()]
+    deadline = request_deadline(portal)
     for row in table.get("projects", []):
         prj_id = row["id"]
         if prj_id in active or not row.get("host"):
             continue
         if server_stem(row["host"]) != stem:
             continue
-        flag = check_archived(prj_id, portal, refresh=refresh) if portal.get(
-            "check_archive", True) else None
+        flag = (_archived_or_none(prj_id, portal, refresh, deadline)
+                if portal.get("check_archive", True) else None)
         if flag is True or (flag is None and portal.get("exclude_archive_unknown")):
             continue
         result.append({

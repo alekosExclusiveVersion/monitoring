@@ -315,8 +315,9 @@
     "admin_cache_ttl_hours": 24,
     "admin_page_size": 50000,
     "check_archive": true,
-    "timeout": 30,
-    "retries": 2,
-    "exclude_archive_unknown": false
+    "timeout": 15,
+    "retries": 1,
+    "exclude_archive_unknown": false,
+    "archive_cache_ttl_hours": 24
   }
 }
