@@ -6,6 +6,8 @@
 #   tradesoft-tg-support-reader каждые 10 минут   — tg_support_alert.py (оповещения ts-support)
 #   tradesoft-b24-support-reader каждые 10 минут  — b24_support_alert.py (оповещения B24 chat598)
 #   tradesoft-db-clean          ежедневно 21:00  — db_clean.py --commit --notify
+#   tradesoft-db-clean-sweep    ежедневно 06:00/12:00/18:00 — db_clean.py --sweep --notify
+#     (очистка файлов логов/журналов всех найденных БД; без удаления)
 #   tradesoft-share-clean       еженедельно ВС 03:00 — clean_client_dbs.py --commit
 #     (шара \\aisql\share\БД клиентов: файлы старше 3 мес по маске
 #      bak/zip/rar/7z/backup/mdf/ldf + пустые папки; отчёт B24+Telegram)
@@ -75,6 +77,9 @@ $trigHourly = New-ScheduledTaskTrigger -Once -At (Get-Date) `
 $trig10min = New-ScheduledTaskTrigger -Once -At (Get-Date) `
     -RepetitionInterval (New-TimeSpan -Minutes 10)
 $trigDaily = New-ScheduledTaskTrigger -Daily -At "21:00"
+$trigMorning = New-ScheduledTaskTrigger -Daily -At "06:00"
+$trigNoon = New-ScheduledTaskTrigger -Daily -At "12:00"
+$trigEvening = New-ScheduledTaskTrigger -Daily -At "18:00"
 $trigWeeklySun = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At "03:00"
 
 New-Task "tradesoft-pricing-alert" "`"$MonitoringRepo\pricing_alert.py`" --collect-only" $trigAlert
@@ -86,6 +91,10 @@ foreach ($at in @("09:00", "15:00", "21:00")) {
 New-Task "tradesoft-tg-support-reader" "`"$MonitoringRepo\tg_support_alert.py`"" $trig10min
 New-Task "tradesoft-b24-support-reader" "`"$MonitoringRepo\b24_support_alert.py`"" $trig10min
 New-Task "tradesoft-db-clean" "`"$DbCleanRepo\db_clean.py`" --commit --notify" $trigDaily
+$actionSweep = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$DbCleanRepo\db_clean.py`" --sweep --notify" -WorkingDirectory $MonitoringRepo
+$settingsSweep = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+Register-ScheduledTask -TaskName "tradesoft-db-clean-sweep" -Action $actionSweep -Triggers @($trigMorning, $trigNoon, $trigEvening) -Settings $settingsSweep -Force | Out-Null
+Write-Host "task created: tradesoft-db-clean-sweep"
 New-Task "tradesoft-share-clean" "`"$MonitoringRepo\clean_client_dbs.py`" --commit" $trigWeeklySun
 
 # --- retry db-clean: каждые 30 мин, пока стоит маркер ------------------------
