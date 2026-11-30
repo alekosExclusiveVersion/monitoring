@@ -13,14 +13,30 @@
 [CmdletBinding()]
 param(
     [string]$MonitoringRepo = $env:MONITORING_REPO,
-    [string]$DbCleanRepo    = "$env:USERPROFILE\Work\scripts\db-clean",
-    [string]$LogDir         = "$env:USERPROFILE\Work\logs"
+    [string]$DbCleanRepo    = $env:DB_CLEAN_REPO,
+    [string]$LogDir         = $env:DB_CLEAN_LOG
 )
 
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($MonitoringRepo)) {
     $MonitoringRepo = "$env:USERPROFILE\Work\scripts\monitoring"
+}
+# Проект db-clean на Windows живёт в D:\Projects\db-clean, а не в ~/Work/scripts.
+# Приоритет: аргумент/env DB_CLEAN_REPO → Windows-путь → старый macOS-путь.
+if ([string]::IsNullOrWhiteSpace($DbCleanRepo)) {
+    if (Test-Path -LiteralPath 'D:\Projects\db-clean\db_clean.py') {
+        $DbCleanRepo = 'D:\Projects\db-clean'
+    } else {
+        $DbCleanRepo = "$env:USERPROFILE\Work\scripts\db-clean"
+    }
+}
+if ([string]::IsNullOrWhiteSpace($LogDir)) {
+    if ($env:DB_CLEAN_LOG) {
+        $LogDir = Split-Path -Path $env:DB_CLEAN_LOG -Parent
+    } else {
+        $LogDir = "$env:USERPROFILE\Work\logs"
+    }
 }
 $marker = $env:DB_CLEAN_RETRY_MARKER
 if ([string]::IsNullOrWhiteSpace($marker)) {

@@ -93,7 +93,7 @@ New-Task "tradesoft-b24-support-reader" "`"$MonitoringRepo\b24_support_alert.py`
 New-Task "tradesoft-db-clean" "`"$DbCleanRepo\db_clean.py`" --commit --notify" $trigDaily
 $actionSweep = New-ScheduledTaskAction -Execute $venvPyw -Argument "`"$DbCleanRepo\db_clean.py`" --sweep --notify" -WorkingDirectory $MonitoringRepo
 $settingsSweep = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
-Register-ScheduledTask -TaskName "tradesoft-db-clean-sweep" -Action $actionSweep -Triggers @($trigMorning, $trigNoon, $trigEvening) -Settings $settingsSweep -Force | Out-Null
+Register-ScheduledTask -TaskName "tradesoft-db-clean-sweep" -Action $actionSweep -Trigger @($trigMorning, $trigNoon, $trigEvening) -Settings $settingsSweep -Force | Out-Null
 Write-Host "task created: tradesoft-db-clean-sweep"
 New-Task "tradesoft-share-clean" "`"$MonitoringRepo\clean_client_dbs.py`" --commit" $trigWeeklySun
 

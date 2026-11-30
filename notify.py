@@ -304,6 +304,11 @@ def send_telegram(text: str) -> list[int]:
         thread_id = secret_get("opencode.tg-alert-thread")
     except RuntimeError:
         pass
+    # Секрет темы должен быть числом (forum topic id). Если в нём лежит не
+    # число (например, ссылка t.me) — считаем тему не заданной, иначе int()
+    # падает на всём дайджесте и задача уходит в failure.
+    if thread_id is not None and not str(thread_id).strip().isdigit():
+        thread_id = None
     # Чат — форум: без темы Telegram кладёт сообщение в General («флудилку»).
     # Поэтому отсутствие темы — ошибка, а не тихий откат в общий чат.
     # Осознанный откат включается TG_ALLOW_GENERAL=1.
